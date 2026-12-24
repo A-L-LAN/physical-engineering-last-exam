@@ -1,0 +1,27 @@
+{
+    "task": {
+        "path": "/mnt/c/Users/Allan/Desktop/ple/runs/custom-openai-20261221-220516/tasks/cooling-water-flush-plan"
+    },
+    "trial_name": "cooling-water-flush-plan__JZY7bjo",
+    "trials_dir": "/mnt/c/Users/Allan/Desktop/ple/runs/custom-openai-20261221-220516/attempt1/jobs/dev",
+    "agent": {
+        "import_path": "kit.harbor_agent:ServeAgent",
+        "model_name": "gpt-oss-120b",
+        "kwargs": {
+            "harness": "custom-openai",
+            "url": "ws://127.0.0.1:8765",
+            "deliverables": {
+                "cooling-water-flush-plan": [
+                    "/filesystem/final_batch4__mechanical_task5_pcw_flush_mop__blind/output/submission.zip"
+                ]
+            }
+        }
+    },
+    "environment": {
+        "import_path": "kit.harbor_docker:KitDockerEnvironment",
+        "extra_docker_compose": [
+            "/mnt/c/Users/Allan/Desktop/ple/runs/custom-openai-20261221-220516/attempt1/task-limits.yaml"
+        ]
+    },
+    "job_id": "76085ea1-5b5f-4fc9-988e-7f11dfc46eed"
+}

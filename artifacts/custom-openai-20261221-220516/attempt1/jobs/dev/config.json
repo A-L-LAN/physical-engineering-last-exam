@@ -1,0 +1,31 @@
+{
+    "job_name": "dev",
+    "jobs_dir": "/mnt/c/Users/Allan/Desktop/ple/runs/custom-openai-20261221-220516/attempt1/jobs",
+    "n_concurrent_trials": 1,
+    "environment": {
+        "import_path": "kit.harbor_docker:KitDockerEnvironment",
+        "extra_docker_compose": [
+            "/mnt/c/Users/Allan/Desktop/ple/runs/custom-openai-20261221-220516/attempt1/task-limits.yaml"
+        ]
+    },
+    "agents": [
+        {
+            "import_path": "kit.harbor_agent:ServeAgent",
+            "model_name": "gpt-oss-120b",
+            "kwargs": {
+                "harness": "custom-openai",
+                "url": "ws://127.0.0.1:8765",
+                "deliverables": {
+                    "cooling-water-flush-plan": [
+                        "/filesystem/final_batch4__mechanical_task5_pcw_flush_mop__blind/output/submission.zip"
+                    ]
+                }
+            }
+        }
+    ],
+    "tasks": [
+        {
+            "path": "/mnt/c/Users/Allan/Desktop/ple/runs/custom-openai-20261221-220516/tasks/cooling-water-flush-plan"
+        }
+    ]
+}

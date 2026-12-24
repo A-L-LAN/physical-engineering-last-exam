@@ -1,0 +1,24 @@
+Docker compose down failed: Docker compose command failed for environment cooling-water-flush-plan. Command: docker compose --project-name cooling-water-flush-plan__jzy7bjo__env --project-directory /mnt/c/Users/Allan/Desktop/ple/runs/custom-openai-20261221-220516/tasks/cooling-water-flush-plan/environment -f /tmp/tmpxjgejg4f/cooling-water-flush-plan__JZY7bjo__env-docker-compose-resources.json -f /home/allan/.local/share/uv/tools/harbor/lib/python3.14/site-packages/harbor/environments/docker/docker-compose-build.yaml -f /mnt/c/Users/Allan/Desktop/ple/runs/custom-openai-20261221-220516/attempt1/task-limits.yaml -f /tmp/tmpef9ahs83/docker-compose-environment.json -f /tmp/tmpcrqfc2cf/docker-compose-mounts.json -f /home/allan/.local/share/uv/tools/harbor/lib/python3.14/site-packages/harbor/environments/docker/docker-compose-egress-control.yaml -f /mnt/c/Users/Allan/Desktop/ple/kit/compose/docker-compose-egress-gost.yaml -f /tmp/tmpyqg8prbr/docker-compose-egress-control-services.json down --rmi local --volumes --remove-orphans. Return code: 1. Stdout: shell-init: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory
+validating /tmp/tmpxjgejg4f/cooling-water-flush-plan__JZY7bjo__env-docker-compose-resources.json: error in parsing "compose-spec.json": getwd: no such file or directory
+. Stderr: None. 
+  1/1 Mean: 0.000 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 0:00:08 0:00:00
+adhoc • plebench-serve • gpt-oss-120b
+┏━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━┓
+┃ Trials ┃ Exceptions ┃  Mean ┃
+┡━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━┩
+│      0 │          1 │ 0.000 │
+└────────┴────────────┴───────┘
+
+┏━━━━━━━━━━━━━━┳━━━━━━━┓
+┃ Exception    ┃ Count ┃
+┡━━━━━━━━━━━━━━╇━━━━━━━┩
+│ RuntimeError │     1 │
+└──────────────┴───────┘
+
+Job Info
+Total runtime: 9s
+Results written to /mnt/c/Users/Allan/Desktop/ple/runs/custom-openai-20261221-220516/attempt1/jobs/dev/result.json
+Inspect results by running `harbor view /mnt/c/Users/Allan/Desktop/ple/runs/custom-openai-20261221-220516/attempt1/jobs`
+Share results by running `harbor upload 
+/mnt/c/Users/Allan/Desktop/ple/runs/custom-openai-20261221-220516/attempt1/jobs/dev`
+

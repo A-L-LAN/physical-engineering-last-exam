@@ -1,0 +1,126 @@
+# batch_transport.py
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(
+    os.environ.get(
+        "PLE_BATCH_DIR",
+        Path(__file__).parent / "batch_exchange",
+    )
+)
+
+REQUEST_DIR = ROOT / "requests"
+RESPONSE_DIR = ROOT / "responses"
+ARCHIVE_DIR = ROOT / "archive"
+
+POLL_INTERVAL = float(os.environ.get("BATCH_POLL_INTERVAL", "2"))
+REQUEST_TIMEOUT = float(os.environ.get("BATCH_REQUEST_TIMEOUT", "21600"))
+
+
+def initialise() -> None:
+    """Create exchange directories."""
+    for directory in (REQUEST_DIR, RESPONSE_DIR, ARCHIVE_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
+
+
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    """Write JSON through a temporary file, then atomically rename it."""
+    temporary = path.with_suffix(path.suffix + ".tmp")
+
+    with temporary.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+
+    temporary.replace(path)
+
+
+async def submit(
+    *,
+    endpoint: str,
+    payload: dict[str, Any],
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """
+    Submit one inference request and wait for its matching response.
+
+    endpoint: API endpoint identifier, e.g. 'chat.completions'.
+    payload: JSON-serializable OpenAI-compatible request parameters.
+    """
+    initialise()
+
+    request_id = uuid.uuid4().hex
+    request_path = REQUEST_DIR / f"{request_id}.json"
+    response_path = RESPONSE_DIR / f"{request_id}.json"
+
+    request = {
+        "protocol_version": 1,
+        "request_id": request_id,
+        "created_at": time.time(),
+        "endpoint": endpoint,
+        "payload": payload,
+    }
+
+    _write_json_atomic(request_path, request)
+
+    print(
+        f"[batch] Waiting for {request_id} "
+        f"({endpoint})",
+        flush=True,
+    )
+
+    deadline = time.monotonic() + (
+        REQUEST_TIMEOUT if timeout is None else timeout
+    )
+
+    while time.monotonic() < deadline:
+        if response_path.exists():
+            try:
+                with response_path.open("r", encoding="utf-8") as f:
+                    response = json.load(f)
+            except (json.JSONDecodeError, OSError):
+                await asyncio.sleep(POLL_INTERVAL)
+                continue
+
+            if response.get("request_id") != request_id:
+                raise RuntimeError(
+                    f"Response ID mismatch for {request_id}"
+                )
+
+            if response.get("error"):
+                raise RuntimeError(
+                    f"Batch inference failed: {response['error']}"
+                )
+
+            if "completion" not in response:
+                raise RuntimeError(
+                    f"Response {request_id} has no completion object"
+                )
+
+            archive_path = ARCHIVE_DIR / f"{request_id}.json"
+            response_path.replace(archive_path)
+
+            try:
+                request_path.replace(
+                    ARCHIVE_DIR / f"{request_id}.request.json"
+                )
+            except FileNotFoundError:
+                pass
+
+            return response["completion"]
+
+        await asyncio.sleep(POLL_INTERVAL)
+
+    raise TimeoutError(
+        f"No batch response received for {request_id} "
+        f"within {REQUEST_TIMEOUT} seconds"
+    )

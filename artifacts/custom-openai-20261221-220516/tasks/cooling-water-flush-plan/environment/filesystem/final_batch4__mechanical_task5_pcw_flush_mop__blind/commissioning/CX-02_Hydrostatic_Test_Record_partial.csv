@@ -1,0 +1,9 @@
+circuit_tie_in,test_date,test_medium,test_pressure_psig,hold_minutes,result,witness,chart_record
+TI-C1-01 / TI-C1-02,2026-06-22,water,127.5,120,PASS,"R. Aldana, CxA",TR-0412
+TI-C2-01 / TI-C2-02,2026-06-23,water,127.5,120,PASS,"R. Aldana, CxA",TR-0413
+TI-C3-01 / TI-C3-02,2026-06-24,water,127.5,120,PASS,"R. Aldana, CxA",TR-0414
+TI-C4-01 / TI-C4-02,2026-06-25,water,127.5,120,PASS,"R. Aldana, CxA",TR-0415
+TI-C5-01 / TI-C5-02,2026-06-26,water,127.5,120,PASS,"R. Aldana, CxA",TR-0416
+TI-C6-01 / TI-C6-02,2026-06-27,water,127.5,120,PASS,"R. Aldana, CxA",TR-0417
+TI-C7-01 / TI-C7-02,2026-06-28,water,127.5,120,PASS,"R. Aldana, CxA",TR-0418
+TI-C8-01 / TI-C8-02,2026-06-29,water,127.5,120,PASS,"R. Aldana, CxA",TR-0419

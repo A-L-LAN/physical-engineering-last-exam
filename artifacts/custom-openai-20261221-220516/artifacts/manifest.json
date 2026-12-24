@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+  "created": "2026-12-21T19:05:31Z",
+  "harness": {
+    "name": "custom-openai",
+    "model_api": "gpt-oss-120b",
+    "tree": null,
+    "commit": null,
+    "dirty": false
+  },
+  "tasks": {}
+}
