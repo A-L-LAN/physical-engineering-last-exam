@@ -1,0 +1,24 @@
+{
+  "request_id": "cb4684e6c38340bfa72bb6935fe95ebe",
+  "completion": {
+    "id": "chatcmpl-4b830a30436e4d3694312a4e2e8a891b",
+    "object": "chat.completion",
+    "model": "gpt-oss-120b",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": null
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 7378,
+      "completion_tokens": 814,
+      "total_tokens": 8192
+    },
+    "vllm_finish_reason": "length"
+  }
+}
