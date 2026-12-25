@@ -719,7 +719,7 @@ class EngineeringPlanner:
                 discipline=discipline,
                 source="task_text",
                 mandatory=self._is_mandatory(normalized),
-                verified=True,
+                verified=False,
                 status="identified",
             )
 
@@ -1158,7 +1158,10 @@ class EngineeringPlanner:
             ]
 
             if all(
-                dependency.status == StageStatus.COMPLETED
+                dependency.status in {
+                    StageStatus.COMPLETED,
+                    StageStatus.SKIPPED,
+                }
                 for dependency in dependency_records
             ):
                 record.status = StageStatus.READY
