@@ -1221,12 +1221,27 @@ class RoutingOptimizer:
             bounds,
         )
 
-        findings = self.validate_route(
-            points,
-            obstacles,
-            bounds,
-            clearance,
-        )
+        
+        # A zero-length route is valid when the exact start and end
+        # coordinates are identical and the point is not blocked.
+        if exact_start == exact_end:
+            if not self._is_valid(
+                exact_start,
+                obstacle_list,
+                bounds,
+            ):
+                raise NoRouteFound(
+                    "Zero-length route point is blocked or outside workspace."
+                )
+
+            findings = []
+        else:
+            findings = self.validate_route(
+                points,
+                obstacles,
+                bounds,
+                clearance,
+            )
 
         length = self.calculate_length(points)
         bends = self.count_bends(points)
@@ -1296,7 +1311,7 @@ class RoutingOptimizer:
         for index, destination in enumerate(destinations):
             results.append(
                 self.route(
-                    source=source_point,
+                    start=source_point,
                     end=destination,
                     obstacles=obstacle_list,
                     bounds=bounds,
