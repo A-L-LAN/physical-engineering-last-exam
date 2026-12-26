@@ -65,6 +65,7 @@ class PLETaskAdapter:
             ocr_min_text_chars=20,
             ocr_min_confidence=30.0,
         )
+
         self.geometry = geometry or GeometryAdapter(unit="m")
         self.routing = routing or RoutingOptimizer()
         self.ifc = ifc or IFCAdapter()
@@ -74,6 +75,31 @@ class PLETaskAdapter:
     # ---------------------------------------------------------
     # Shared serialization and provenance
     # ---------------------------------------------------------
+
+    def _drawing_ocr_metadata(self) -> dict[str, Any]:
+        """
+        Return the active drawing OCR settings for auditability.
+
+        getattr keeps injected DrawingAdapter-compatible test doubles
+        and custom adapters backward-compatible.
+        """
+        return {
+            "enabled": bool(
+                getattr(self.drawing, "enable_ocr", False)
+            ),
+            "language": getattr(
+                self.drawing, "ocr_language", None
+            ),
+            "dpi": getattr(
+                self.drawing, "ocr_dpi", None
+            ),
+            "minimum_text_chars": getattr(
+                self.drawing, "ocr_min_text_chars", None
+            ),
+            "minimum_confidence": getattr(
+                self.drawing, "ocr_min_confidence", None
+            ),
+        }
 
     @staticmethod
     def _json_bytes(data: Any) -> bytes:
@@ -121,7 +147,6 @@ class PLETaskAdapter:
             char if char.isalnum() or char in "-_" else "_"
             for char in check_name.lower()
         )
-
         report_id = uuid.uuid4().hex
         path = (
             self.validation_dir
@@ -158,7 +183,6 @@ class PLETaskAdapter:
             check_name,
             report_dict,
         )
-
         findings = report_dict.get("findings", [])
         if not isinstance(findings, list):
             findings = []
@@ -208,7 +232,6 @@ class PLETaskAdapter:
             raise ValueError("instruction cannot be empty.")
 
         drawing_report = {}
-
         if inspect_drawings:
             results = self.drawing.inspect_directory(self.workdir)
             drawing_report = self.drawing.build_report(results)
@@ -222,6 +245,10 @@ class PLETaskAdapter:
             metadata={
                 "workdir": str(self.workdir),
                 "coordinator_version": "1.0.0",
+                "drawing_ocr": self._drawing_ocr_metadata(),
+                "drawing_report_sha256": self._digest(
+                    drawing_report
+                ),
             },
         )
 
@@ -253,6 +280,8 @@ class PLETaskAdapter:
             f"drawing-input:sha256:{self._digest(report)}"
         )
 
+        ocr_metadata = self._drawing_ocr_metadata()
+
         registration = self._register(
             adapter="drawing",
             check_name="drawing_inventory_and_extraction",
@@ -260,9 +289,15 @@ class PLETaskAdapter:
             artifact_ref=artifact_ref,
             report=report,
             metadata={
-                "ocr_enabled": self.drawing.enable_ocr,
+                "ocr_enabled": ocr_metadata["enabled"],
+                "ocr_configuration": ocr_metadata,
                 "visual_review_required": report.get(
                     "requires_visual_review", False
+                ),
+                "evidence_policy": (
+                    "OCR output is candidate evidence only. OCR "
+                    "confidence, including 1.0, does not verify "
+                    "an engineering value."
                 ),
                 "limitations": [
                     "Inventory and text extraction do not prove "
@@ -348,7 +383,7 @@ class PLETaskAdapter:
                 "method": "3D axis-aligned bounding boxes",
                 "limitations": [
                     "AABB checks are approximations for complex geometry.",
-                    "Exact solid intersections are not performed."
+                    "Exact solid intersections are not performed.",
                 ],
             },
         )
@@ -426,7 +461,7 @@ class PLETaskAdapter:
                 "limitations": [
                     "2D orthogonal routing only.",
                     "No hydraulic, electrical, or thermal capacity sizing.",
-                    "No full 3D MEP routing."
+                    "No full 3D MEP routing.",
                 ],
             },
         )
@@ -448,7 +483,6 @@ class PLETaskAdapter:
         require_representations: bool = True,
     ) -> dict[str, Any]:
         self._require_plan()
-
         path = Path(file_path).expanduser().resolve()
 
         if not path.is_file():
@@ -515,6 +549,16 @@ class PLETaskAdapter:
             "Engineering workflow rules:\n"
             "- Do not claim a requirement is verified without "
             "verified evidence references.\n"
+            "- Treat all OCR text and OCR-derived dimensions as "
+            "candidate evidence only; preserve their source, "
+            "extraction method, and confidence, but never treat "
+            "confidence as engineering verification.\n"
+            "- OCR confidence, even 0.99 or 1.0, must not "
+            "independently authorize a dimension, satisfy a "
+            "requirement, or establish that a drawing has been "
+            "visually interpreted. Inspect the original source "
+            "and register independently corroborated evidence "
+            "before verification.\n"
             "- Do not claim an adapter check passed unless its "
             "report has been registered.\n"
             "- All required validations must have passing results "
