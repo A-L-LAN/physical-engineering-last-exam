@@ -89,6 +89,12 @@ class EvidenceStatus(str, Enum):
     CONFLICTING = "conflicting"
     REJECTED = "rejected"
 
+class EvidenceProvenance(str, Enum):
+    OCR_CANDIDATE = "ocr_candidate"
+    DRAWING_EXTRACTED = "drawing_extracted"
+    USER_SUPPLIED = "user_supplied"
+    UNKNOWN = "unknown"    
+
 
 class ValidationStatus(str, Enum):
     PASSED = "passed"
@@ -141,6 +147,8 @@ class EvidenceReference:
 
     status: str = EvidenceStatus.EXTRACTED.value
     notes: list[str] = field(default_factory=list)
+    provenance: str = EvidenceProvenance.UNKNOWN.value
+    confidence: Optional[float] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -301,7 +309,7 @@ class EngineeringPlanner:
     It does not run external engineering adapters.
     """
 
-    VERSION = "0.2.0"
+    VERSION = "0.3.0"
 
     # --------------------------------------------------------
     # Discipline detection
@@ -888,6 +896,58 @@ class EngineeringPlanner:
     # Evidence registration and extraction
     # ========================================================
 
+    @staticmethod
+    def _validate_confidence(confidence: Any) -> Optional[float]:
+        """Validate optional evidence confidence on the normalized 0..1 scale.
+
+        Booleans are rejected even though ``bool`` subclasses ``int``.
+        OCR adapters must normalize percentage confidence before sending it
+        to the planner; this method deliberately does not rescale values.
+        """
+        if confidence is None:
+            return None
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+            raise ValueError("Evidence confidence must be a number between 0 and 1.")
+        confidence = float(confidence)
+        if not 0.0 <= confidence <= 1.0:
+            raise ValueError("Evidence confidence must be between 0 and 1.")
+        return confidence
+
+    @staticmethod
+    def _infer_evidence_provenance(
+        evidence_type: Any = None,
+        extraction_method: Any = None,
+        provenance: Any = None,
+    ) -> str:
+        """Infer provenance conservatively, with OCR detection taking priority.
+
+        An explicit provenance label must never override an OCR extraction
+        marker (for example, ``pytesseract``).
+        """
+        method = str(extraction_method or "").strip().lower()
+        kind = str(evidence_type or "").strip().lower()
+        explicit = (
+            provenance.value if isinstance(provenance, EvidenceProvenance)
+            else str(provenance or "").strip().lower()
+        )
+        ocr_markers = ("ocr", "tesseract", "pytesseract")
+        if (
+            any(marker in method for marker in ocr_markers)
+            or kind in {"ocr", "ocr_text", "ocr_candidate"}
+            or explicit == EvidenceProvenance.OCR_CANDIDATE.value
+        ):
+            return EvidenceProvenance.OCR_CANDIDATE.value
+
+        allowed = {item.value for item in EvidenceProvenance}
+        if explicit:
+            if explicit not in allowed:
+                raise ValueError(f"Unsupported evidence provenance: {explicit}")
+            return explicit
+
+        if method:
+            return EvidenceProvenance.DRAWING_EXTRACTED.value
+        return EvidenceProvenance.UNKNOWN.value
+
     def extract_evidence(
         self,
         drawing_report: dict[str, Any],
@@ -922,7 +982,19 @@ class EngineeringPlanner:
                     source_location=item.get("source_location"),
                     extraction_method=item.get("extraction_method"),
                     status=EvidenceStatus.EXTRACTED.value,
-                    notes=list(item.get("notes") or []),
+                    notes=(
+                        list(item.get("notes") or [])
+                        if isinstance(item.get("notes") or [], (list, tuple))
+                        else [str(item.get("notes"))]
+                    ),
+                    provenance=self._infer_evidence_provenance(
+                        evidence_type=item.get("evidence_type"),
+                        extraction_method=item.get("extraction_method"),
+                        provenance=item.get("provenance"),
+                    ),
+                    confidence=self._validate_confidence(
+                        item.get("confidence")
+                    ),
                 )
             )
 
@@ -938,6 +1010,8 @@ class EngineeringPlanner:
         extraction_method: Optional[str] = None,
         notes: Optional[list[str]] = None,
         status: str = EvidenceStatus.UNVERIFIED.value,
+        confidence: Optional[float] = None,
+        provenance: Optional[str] = None,
     ) -> EvidenceReference:
         """Register a new evidence item against an existing plan."""
 
@@ -948,6 +1022,23 @@ class EngineeringPlanner:
         if status not in allowed:
             raise ValueError(f"Unsupported evidence status: {status}")
 
+        inferred_provenance = self._infer_evidence_provenance(
+            evidence_type=evidence_type,
+            extraction_method=extraction_method,
+            provenance=provenance,
+        )
+        validated_confidence = self._validate_confidence(confidence)
+
+        if (
+            inferred_provenance == EvidenceProvenance.OCR_CANDIDATE.value
+            and status == EvidenceStatus.VERIFIED.value
+        ):
+            raise ValueError(
+                "OCR-derived evidence cannot be registered as VERIFIED. "
+                "Register it as a candidate and verify an independently "
+                "inspected source record instead."
+            )
+
         evidence = EvidenceReference(
             evidence_id=self._new_id("EVD"),
             evidence_type=evidence_type,
@@ -957,6 +1048,8 @@ class EngineeringPlanner:
             extraction_method=extraction_method,
             status=status,
             notes=list(notes or []),
+            provenance=inferred_provenance,
+            confidence=validated_confidence,
         )
 
         plan.evidence.append(evidence)
@@ -973,6 +1066,14 @@ class EngineeringPlanner:
         for evidence in plan.evidence:
             if evidence.evidence_id != evidence_id:
                 continue
+
+            if evidence.provenance == EvidenceProvenance.OCR_CANDIDATE.value:
+                raise ValueError(
+                    f"Evidence {evidence_id} is OCR-derived candidate evidence "
+                    "and cannot be verified, regardless of OCR confidence. "
+                    "Inspect and register an independent source record, then "
+                    "verify that separate record."
+                )
 
             if evidence.status in {
                 EvidenceStatus.REJECTED.value,
@@ -1961,6 +2062,14 @@ class EngineeringPlanner:
                 lines.append(f"  Location: {item.source_location}")
 
             lines.append(f"  Status: {item.status}")
+            lines.append(f"  Provenance: {item.provenance}")
+            if item.confidence is not None:
+                lines.append(f"  Extraction confidence: {item.confidence:.3f}")
+            if item.provenance == EvidenceProvenance.OCR_CANDIDATE.value:
+                lines.append(
+                    "  Verification rule: OCR is candidate evidence only; "
+                    "confidence cannot authorize engineering dimensions."
+                )
 
         lines.extend([
             "",
