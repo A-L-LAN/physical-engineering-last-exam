@@ -152,7 +152,12 @@ container, so they are real files of that format.
 PLE ENGINEERING WORKFLOW:
 - An engineering plan is initialized automatically when the task starts. Read it with engineering_status and engineering_instructions.
 - Use the engineering stage tools in dependency order. Start a stage before completing it; record actual output paths when completing it.
-- Inspect supplied drawings with engineering_validate_drawings. Extracted drawing data is candidate evidence, not verified fact. Scanned drawings may require visual review; OCR is disabled.
+- Inspect supplied drawings with engineering_validate_drawings. OCR is enabled by the drawing adapter. Treat all OCR text, measurements, and OCR-derived dimensions as candidate evidence only, never as verified facts.
+- Preserve evidence provenance. For OCR-derived evidence, set provenance to "ocr_candidate", include the extraction method (for example "pytesseract"), retain normalized confidence in the 0.0-1.0 range when available, and identify the original drawing file and location.
+- OCR confidence is extraction confidence, not engineering certainty. A confidence value of 0.99 or 1.0 must never independently authorize a dimension, satisfy a requirement, or establish that a drawing has been visually interpreted.
+- Before verifying a drawing-derived value, inspect the original source drawing and independently corroborate the value using suitable source evidence, such as native CAD/DXF geometry, a visually checked dimension annotation, a specification, or an independently verified calculation. Register corroborating evidence separately.
+- Never attempt to verify OCR-candidate evidence itself. Register it as unverified candidate evidence and use independently corroborated evidence for requirement verification. If the source cannot be checked or corroboration is unavailable, leave the evidence unverified and report the limitation.
+- Register traceable facts with engineering_add_evidence. Verify evidence only after checking the cited original source. Verify requirements only with verified evidence IDs.
 - Register traceable facts with engineering_add_evidence. Verify evidence only after checking the cited source. Verify requirements only with verified evidence IDs.
 - Never invent dimensions, units, capacities, coordinates or standards. Use source artifacts or reproducible calculations.
 - Use engineering_validate_geometry for 3D axis-aligned bounding-box checks, engineering_validate_route for 2D orthogonal routes, and engineering_validate_ifc for IFC files when relevant.
@@ -257,8 +262,44 @@ ENGINEERING_TOOLS = [
     tool("engineering_status", "Return the active engineering plan, workflow stages, validation summary and delivery blockers.", []),
     tool("engineering_instructions", "Return planner-generated instructions for the current or specified stage.", [], stage={"type": "string"}),
     tool("engineering_add_requirement", "Add a task requirement to the engineering plan.", ["description"], description={"type": "string"}, requirement_type={"type": "string"}, discipline={"type": "string"}, mandatory={"type": "boolean"}),
-    tool("engineering_add_evidence", "Register traceable evidence as unverified. Supply an actual source file and location.", ["evidence_type", "value", "source_file"], evidence_type={"type": "string"}, value={"type": "string"}, source_file={"type": "string"}, source_location={"type": "string"}, extraction_method={"type": "string"}, notes={"type": "array", "items": {"type": "string"}}),
-    tool("engineering_verify_evidence", "Verify evidence only after checking its original source.", ["evidence_id"], evidence_id={"type": "string"}, notes={"type": "array", "items": {"type": "string"}}),
+    tool(
+      "engineering_add_evidence",
+      "Register traceable evidence as unverified. Supply the actual original source file and location. For OCR-derived content use provenance='ocr_candidate', include extraction_method, and provide normalized confidence in the 0.0-1.0 range when available. OCR confidence never verifies an engineering value.",
+      ["evidence_type", "value", "source_file"],
+      evidence_type={"type": "string"},
+      value={"type": "string"},
+      source_file={"type": "string"},
+      source_location={"type": "string"},
+      extraction_method={"type": "string"},
+      notes={
+        "type": "array",
+        "items": {"type": "string"},
+        },
+        confidence={
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+        },
+        provenance={
+          "type": "string",
+          "enum": [
+            "ocr_candidate",
+            "drawing_extracted",
+            "user_supplied",
+            "unknown",
+         ],
+        },
+    ),
+    tool(
+      "engineering_verify_evidence",
+      "Verify evidence only after checking the original source. OCR-candidate evidence cannot be verified; independently corroborate the value and register separate evidence instead.",
+      ["evidence_id"],
+      evidence_id={"type": "string"},
+      notes={
+        "type": "array",
+        "items": {"type": "string"},
+      },
+    ),
     tool("engineering_reject_evidence", "Reject evidence and invalidate requirements that depend on it.", ["evidence_id", "reason"], evidence_id={"type": "string"}, reason={"type": "string"}),
     tool("engineering_mark_evidence_conflicting", "Mark evidence as conflicting and invalidate requirements that depend on it.", ["evidence_id", "reason"], evidence_id={"type": "string"}, reason={"type": "string"}),
     tool("engineering_verify_requirement", "Verify or unverify a requirement; strict mode requires verified evidence IDs.", ["requirement_id"], requirement_id={"type": "string"}, verified={"type": "boolean"}, evidence_ids={"type": "array", "items": {"type": "string"}}, notes={"type": "array", "items": {"type": "string"}}),
@@ -1728,7 +1769,21 @@ class Agent:
       result = p.add_requirement(plan, args["description"], args.get("requirement_type"), args.get("discipline"), mandatory=args.get("mandatory", True))
     elif name == "engineering_add_evidence":
       # The model cannot create already-verified evidence in one operation.
-      result = p.add_evidence(plan, args["evidence_type"], args["value"], args["source_file"], args.get("source_location"), args.get("extraction_method"), args.get("notes"), status="unverified")
+      # Preserve provenance and extraction confidence.
+      # The planner independently prevents OCR candidates from
+      # being promoted to verified evidence.
+      result = p.add_evidence(
+        plan,
+        args["evidence_type"],
+        args["value"],
+        args["source_file"],
+        source_location=args.get("source_location"),
+        extraction_method=args.get("extraction_method"),
+        notes=args.get("notes"),
+        status="unverified",
+        confidence=args.get("confidence"),
+        provenance=args.get("provenance"),
+    )
     elif name == "engineering_verify_evidence":
       result = p.verify_evidence(plan, args["evidence_id"], notes=args.get("notes"))
     elif name == "engineering_reject_evidence":
