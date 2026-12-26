@@ -20,7 +20,8 @@ Supported formats:
     MD   - Markdown
 
 Optional dependencies:
-    pypdf       - PDF text extraction
+    pypdf       - PDF text extraction (optional when PyMuPDF is installed)
+    pymupdf     - PDF rendering and scanned-page OCR
     ezdxf       - DXF drawing inspection
     Pillow      - image metadata
     pytesseract - OCR
@@ -85,6 +86,8 @@ IMAGE_EXTENSIONS = {
 MAX_TEXT_CHARS = 500_000
 MAX_OCR_TEXT_CHARS = 100_000
 MAX_DXF_ENTITIES = 100_000
+MAX_OCR_WORDS_PER_PAGE = 5_000
+DEFAULT_OCR_LANGUAGE = "eng"
 
 
 # ============================================================
@@ -183,13 +186,29 @@ class DrawingAdapter:
         recursive: bool = True,
         calculate_hashes: bool = True,
         max_file_size_mb: int = 200,
+        ocr_language: str = DEFAULT_OCR_LANGUAGE,
+        ocr_dpi: int = 250,
+        ocr_min_text_chars: int = 20,
+        ocr_min_confidence: float = 30.0,
+        ocr_page_segmentation_mode: int = 11,
     ):
+        if max_file_size_mb <= 0:
+            raise ValueError("max_file_size_mb must be positive")
+        if ocr_min_text_chars < 0:
+            raise ValueError("ocr_min_text_chars cannot be negative")
+        if not 0 <= ocr_min_confidence <= 100:
+            raise ValueError("ocr_min_confidence must be between 0 and 100")
+
         self.enable_ocr = enable_ocr
         self.recursive = recursive
         self.calculate_hashes = calculate_hashes
-        self.max_file_size_bytes = (
-            max_file_size_mb * 1024 * 1024
-        )
+        self.max_file_size_bytes = max_file_size_mb * 1024 * 1024
+
+        self.ocr_language = ocr_language
+        self.ocr_dpi = max(150, min(int(ocr_dpi), 400))
+        self.ocr_min_text_chars = ocr_min_text_chars
+        self.ocr_min_confidence = float(ocr_min_confidence)
+        self.ocr_page_segmentation_mode = int(ocr_page_segmentation_mode)
 
     # ========================================================
     # Public API
@@ -462,95 +481,219 @@ class DrawingAdapter:
         path: Path,
         file_info: DrawingFile,
     ) -> DrawingResult:
+        """
+        Extract embedded PDF text and OCR scanned pages when enabled.
+
+        Embedded text is preferred. OCR is used as a fallback on pages
+        whose text layer is absent or too short.
+        """
         result = DrawingResult(file=file_info)
 
         try:
             from pypdf import PdfReader
         except ImportError:
+            PdfReader = None
+
+        try:
+            import pymupdf
+        except ImportError:
+            pymupdf = None
+
+        if PdfReader is None and pymupdf is None:
             result.warnings.append(
-                "PDF extraction unavailable. "
-                "Install pypdf to extract PDF text."
+                "PDF inspection unavailable. Install pypdf or pymupdf."
             )
             result.file.status = "metadata_only"
             return result
 
         try:
-            reader = PdfReader(str(path))
+            page_texts: list[str] = []
+            page_count = 0
+            metadata: dict[str, Any] = {}
+            pymupdf_document = None
 
-            result.metadata = {
-                "page_count": len(reader.pages),
-                "pdf_metadata": (
-                    dict(reader.metadata)
-                    if reader.metadata
-                    else {}
-                ),
-            }
-
-            page_texts = []
-
-            for page_number, page in enumerate(
-                reader.pages,
-                start=1,
-            ):
+            if PdfReader is not None:
+                reader = PdfReader(str(path))
+                page_count = len(reader.pages)
                 try:
-                    page_text = page.extract_text() or ""
-                except Exception as exc:
-                    result.warnings.append(
-                        f"Page {page_number}: "
-                        f"text extraction failed: {exc}"
-                    )
-                    page_text = ""
+                    metadata = dict(reader.metadata or {})
+                except Exception:
+                    metadata = {}
 
-                page_text = page_text[:MAX_TEXT_CHARS]
-
-                page_texts.append(
-                    f"\n--- PAGE {page_number} ---\n"
-                    f"{page_text}"
-                )
-
-                if page_text.strip():
-                    result.evidence.append(
-                        DrawingEvidence(
-                            evidence_type="page_text",
-                            value=page_text,
-                            source_file=str(path),
-                            source_location=(
-                                f"PDF page {page_number}"
-                            ),
-                            extraction_method="pypdf",
+                for page_number, page in enumerate(reader.pages, start=1):
+                    try:
+                        page_text = (page.extract_text() or "")[:MAX_TEXT_CHARS]
+                    except Exception as exc:
+                        page_text = ""
+                        result.warnings.append(
+                            f"PDF page {page_number}: embedded text extraction "
+                            f"failed: {exc}"
                         )
+
+                    page_texts.append(page_text)
+                    self._add_embedded_pdf_evidence(
+                        result, page_text, path, page_number
                     )
 
-                    result.evidence.extend(
-                        self._extract_text_evidence(
-                            page_text,
-                            str(path),
-                            f"PDF page {page_number}",
-                            "pypdf",
+                    if self.enable_ocr and self._needs_pdf_ocr(page_text):
+                        if pymupdf is None:
+                            result.warnings.append(
+                                f"PDF page {page_number} needs OCR, but PyMuPDF "
+                                "is unavailable. Install pymupdf."
+                            )
+                            continue
+                        if pymupdf_document is None:
+                            pymupdf_document = pymupdf.open(str(path))
+                        ocr_text = self._ocr_pdf_page(
+                            pymupdf_document[page_number - 1],
+                            result,
+                            path,
+                            page_number,
+                            pymupdf,
                         )
-                    )
-                else:
-                    result.warnings.append(
-                        f"Page {page_number} contains no "
-                        "extractable text. It may be scanned."
+                        if ocr_text.strip():
+                            page_texts[-1] = (
+                                page_texts[-1]
+                                + f"\n[OCR]\n{ocr_text}"
+                            )
+                    elif not page_text.strip() and not self.enable_ocr:
+                        result.warnings.append(
+                            f"PDF page {page_number} has no embedded text. "
+                            "Enable OCR to inspect scanned content."
+                        )
+
+            else:
+                # PyMuPDF-only fallback when pypdf is not installed.
+                pymupdf_document = pymupdf.open(str(path))
+                page_count = len(pymupdf_document)
+                metadata = pymupdf_document.metadata or {}
+
+                for page_number, page in enumerate(pymupdf_document, start=1):
+                    try:
+                        page_text = (page.get_text("text") or "")[:MAX_TEXT_CHARS]
+                    except Exception as exc:
+                        page_text = ""
+                        result.warnings.append(
+                            f"PDF page {page_number}: embedded text extraction "
+                            f"failed: {exc}"
+                        )
+
+                    page_texts.append(page_text)
+                    self._add_embedded_pdf_evidence(
+                        result, page_text, path, page_number,
+                        method="pymupdf",
                     )
 
-            result.text = "\n".join(page_texts)
+                    if self.enable_ocr and self._needs_pdf_ocr(page_text):
+                        ocr_text = self._ocr_pdf_page(
+                            page, result, path, page_number, pymupdf
+                        )
+                        if ocr_text.strip():
+                            page_texts[-1] = (
+                                page_texts[-1]
+                                + f"\n[OCR]\n{ocr_text}"
+                            )
+                    elif not page_text.strip() and not self.enable_ocr:
+                        result.warnings.append(
+                            f"PDF page {page_number} has no embedded text. "
+                            "Enable OCR to inspect scanned content."
+                        )
+
+            if pymupdf_document is not None:
+                pymupdf_document.close()
+
+            result.metadata.update({
+                "page_count": page_count,
+                "pdf_metadata": metadata,
+                "ocr_enabled": self.enable_ocr,
+                "ocr_dpi": self.ocr_dpi,
+                "pdf_text_engine": (
+                    "pypdf" if PdfReader is not None else "pymupdf"
+                ),
+            })
+
+            result.text = "\n".join(
+                f"\n--- PAGE {index} ---\n{text}"
+                for index, text in enumerate(page_texts, start=1)
+            )[:MAX_TEXT_CHARS]
+
             result.file.status = "inspected"
-
-            if not result.text.strip():
+            if not any(text.strip() for text in page_texts) and not any(
+                item.evidence_type == "ocr_text" for item in result.evidence
+            ):
                 result.warnings.append(
-                    "No extractable PDF text found. "
-                    "Visual inspection or OCR is required."
+                    "No readable PDF text was extracted. Visual inspection "
+                    "or a higher-quality scan may be required."
                 )
 
         except Exception as exc:
-            result.errors.append(
-                f"PDF inspection failed: {exc}"
-            )
+            result.errors.append(f"PDF inspection failed: {exc}")
             result.file.status = "error"
+            logger.exception("PDF inspection failed: %s", path)
 
         return result
+
+    def _needs_pdf_ocr(self, embedded_text: str) -> bool:
+        return len((embedded_text or "").strip()) < self.ocr_min_text_chars
+
+    def _add_embedded_pdf_evidence(
+        self,
+        result: DrawingResult,
+        page_text: str,
+        path: Path,
+        page_number: int,
+        method: str = "pypdf",
+    ) -> None:
+        if not page_text.strip():
+            return
+
+        location = f"PDF page {page_number}"
+        result.evidence.append(
+            DrawingEvidence(
+                evidence_type="page_text",
+                value=page_text,
+                source_file=str(path),
+                source_location=location,
+                extraction_method=method,
+                notes=["Extracted from the PDF text layer."],
+            )
+        )
+        result.evidence.extend(
+            self._extract_text_evidence(
+                page_text, str(path), location, method
+            )
+        )
+
+    def _ocr_pdf_page(
+        self,
+        page: Any,
+        result: DrawingResult,
+        path: Path,
+        page_number: int,
+        pymupdf_module: Any,
+    ) -> str:
+        try:
+            scale = self.ocr_dpi / 72.0
+            pixmap = page.get_pixmap(
+                matrix=pymupdf_module.Matrix(scale, scale),
+                alpha=False,
+            )
+            from PIL import Image
+            import io
+
+            with Image.open(io.BytesIO(pixmap.tobytes("png"))) as image:
+                return self._run_ocr_image(
+                    image=image,
+                    result=result,
+                    source_file=str(path),
+                    source_location=f"PDF page {page_number} OCR",
+                )
+        except Exception as exc:
+            result.warnings.append(
+                f"PDF page {page_number}: OCR rendering failed: {exc}"
+            )
+            return ""
+        return ""
 
     # ========================================================
     # DXF inspection
@@ -912,68 +1055,194 @@ class DrawingAdapter:
 
         return result
 
+    @staticmethod
+    def _prepare_ocr_image(image: Any) -> Any:
+        """Normalize and enhance an image before OCR."""
+        from PIL import ImageEnhance, ImageFilter, ImageOps
+
+        image = ImageOps.exif_transpose(image)
+        image = image.convert("L")
+
+        # Upscale small scans while avoiding unbounded memory growth.
+        if image.width < 2400:
+            scale = min(2.0, 2400 / max(image.width, 1))
+            image = image.resize(
+                (max(1, int(image.width * scale)),
+                 max(1, int(image.height * scale)))
+            )
+
+        image = ImageOps.autocontrast(image)
+        image = ImageEnhance.Contrast(image).enhance(1.6)
+        return image.filter(ImageFilter.SHARPEN)
+
+    def _run_ocr_image(
+        self,
+        image: Any,
+        result: DrawingResult,
+        source_file: str,
+        source_location: str,
+    ) -> str:
+        """Run Tesseract and retain word text, confidence and pixel boxes."""
+        try:
+            import pytesseract
+            from pytesseract import Output
+        except ImportError:
+            result.warnings.append(
+                "OCR dependencies unavailable. Install pytesseract and Pillow."
+            )
+            return ""
+
+        try:
+            processed = self._prepare_ocr_image(image)
+            config = (
+                f"--oem 3 --psm {self.ocr_page_segmentation_mode}"
+            )
+            data = pytesseract.image_to_data(
+                processed,
+                lang=self.ocr_language,
+                config=config,
+                output_type=Output.DICT,
+            )
+
+            words: list[dict[str, Any]] = []
+            confidence_values: list[float] = []
+
+            for index, raw_word in enumerate(data.get("text", [])):
+                word = str(raw_word).strip()
+                if not word:
+                    continue
+                try:
+                    confidence = float(data["conf"][index])
+                except (KeyError, IndexError, TypeError, ValueError):
+                    continue
+                if confidence < 0:
+                    continue
+
+                confidence_values.append(confidence)
+                if len(words) < MAX_OCR_WORDS_PER_PAGE:
+                    words.append({
+                        "text": word,
+                        "confidence": round(confidence, 2),
+                        "bbox": {
+                            "x": int(data["left"][index]),
+                            "y": int(data["top"][index]),
+                            "width": int(data["width"][index]),
+                            "height": int(data["height"][index]),
+                        },
+                        "block_num": int(data["block_num"][index]),
+                        "par_num": int(data["par_num"][index]),
+                        "line_num": int(data["line_num"][index]),
+                        "word_num": int(data["word_num"][index]),
+                    })
+
+            extracted = pytesseract.image_to_string(
+                processed,
+                lang=self.ocr_language,
+                config=config,
+            )[:MAX_OCR_TEXT_CHARS]
+
+            average_confidence = (
+                sum(confidence_values) / len(confidence_values)
+                if confidence_values else None
+            )
+
+            result.metadata.setdefault("ocr", []).append({
+                "source_location": source_location,
+                "word_count": len(confidence_values),
+                "stored_word_count": len(words),
+                "average_confidence": (
+                    round(average_confidence, 2)
+                    if average_confidence is not None else None
+                ),
+                "coordinate_space": "preprocessed_image_pixels",
+                "words": words,
+                "review_required": True,
+            })
+
+            if extracted.strip():
+                normalized_confidence = (
+                    round(average_confidence / 100.0, 4)
+                    if average_confidence is not None else None
+                )
+                result.evidence.append(
+                    DrawingEvidence(
+                        evidence_type="ocr_text",
+                        value=extracted,
+                        source_file=source_file,
+                        source_location=source_location,
+                        extraction_method="pytesseract",
+                        confidence=normalized_confidence,
+                        notes=[
+                            "OCR-derived text; not verified engineering data.",
+                            "Verify dimensions and annotations against the original.",
+                            "Word boxes refer to the preprocessed image pixel space.",
+                        ],
+                    )
+                )
+                result.evidence.extend(
+                    self._extract_text_evidence(
+                        extracted,
+                        source_file,
+                        source_location,
+                        "pytesseract",
+                    )
+                )
+
+            if len(extracted.strip()) < self.ocr_min_text_chars:
+                result.warnings.append(
+                    f"{source_location}: OCR returned little readable text."
+                )
+            if (
+                average_confidence is not None
+                and average_confidence < self.ocr_min_confidence
+            ):
+                result.warnings.append(
+                    f"{source_location}: low average OCR confidence "
+                    f"({average_confidence:.1f}%)."
+                )
+            if len(confidence_values) > MAX_OCR_WORDS_PER_PAGE:
+                result.warnings.append(
+                    f"{source_location}: word metadata truncated to "
+                    f"{MAX_OCR_WORDS_PER_PAGE} entries."
+                )
+
+            return extracted
+
+        except Exception as exc:
+            result.warnings.append(
+                f"OCR failed at {source_location}: {exc}"
+            )
+            logger.exception("OCR failed for %s (%s)", source_file, source_location)
+            return ""
+
     def _run_ocr(
         self,
         path: Path,
         result: DrawingResult,
     ) -> None:
-        """Run optional OCR on an image."""
-
+        """Run OCR on a raster drawing."""
         try:
-            import pytesseract
             from PIL import Image
         except ImportError:
             result.warnings.append(
-                "OCR dependencies unavailable. "
-                "Install Pillow and pytesseract."
+                "Image inspection unavailable. Install Pillow."
             )
             return
 
         try:
             with Image.open(path) as image:
-                extracted = pytesseract.image_to_string(
-                    image
+                extracted = self._run_ocr_image(
+                    image=image,
+                    result=result,
+                    source_file=str(path),
+                    source_location="Image OCR",
                 )
-
-            extracted = extracted[
-                :MAX_OCR_TEXT_CHARS
-            ]
-
             result.text = extracted
-
-            if extracted.strip():
-                result.evidence.append(
-                    DrawingEvidence(
-                        evidence_type="ocr_text",
-                        value=extracted,
-                        source_file=str(path),
-                        extraction_method="pytesseract",
-                        confidence=None,
-                        notes=[
-                            "OCR text may contain recognition errors.",
-                            "Verify dimensions and annotations against "
-                            "the original drawing.",
-                        ],
-                    )
-                )
-
-                result.evidence.extend(
-                    self._extract_text_evidence(
-                        extracted,
-                        str(path),
-                        "Image OCR",
-                        "pytesseract",
-                    )
-                )
-            else:
-                result.warnings.append(
-                    "OCR returned no readable text."
-                )
-
+            if not extracted.strip():
+                result.warnings.append("OCR returned no readable image text.")
         except Exception as exc:
-            result.warnings.append(
-                f"OCR failed: {exc}"
-            )
+            result.warnings.append(f"Image OCR failed: {exc}")
+            logger.exception("Image OCR failed: %s", path)
 
     # ========================================================
     # Text inspection
@@ -1320,7 +1589,7 @@ def main() -> int:
     parser.add_argument(
         "--ocr",
         action="store_true",
-        help="Enable optional image OCR.",
+        help="Enable OCR for raster images and scanned PDF pages.",
     )
 
     args = parser.parse_args()

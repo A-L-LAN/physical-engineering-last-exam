@@ -57,9 +57,13 @@ class PLETaskAdapter:
         )
 
         self.drawing = drawing or DrawingAdapter(
-            enable_ocr=False,
+            enable_ocr=True,
             recursive=True,
             calculate_hashes=True,
+            ocr_language="eng",
+            ocr_dpi=250,
+            ocr_min_text_chars=20,
+            ocr_min_confidence=30.0,
         )
         self.geometry = geometry or GeometryAdapter(unit="m")
         self.routing = routing or RoutingOptimizer()
