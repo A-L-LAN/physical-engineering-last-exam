@@ -41,6 +41,11 @@ import openai
 import taskbridge
 import batch_transport
 
+try:
+  from ple_task_adapter import PLETaskAdapter
+except ImportError:  # Keep the base harness usable when optional adapters are absent.
+  PLETaskAdapter = None
+
 MODEL = os.environ.get("MODEL_NAME", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
@@ -144,6 +149,17 @@ container, so they are real files of that format.
 - Before you finish, open every deliverable again and check that it is complete and readable.
 - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
+PLE ENGINEERING WORKFLOW:
+- An engineering plan is initialized automatically when the task starts. Read it with engineering_status and engineering_instructions.
+- Use the engineering stage tools in dependency order. Start a stage before completing it; record actual output paths when completing it.
+- Inspect supplied drawings with engineering_validate_drawings. Extracted drawing data is candidate evidence, not verified fact. Scanned drawings may require visual review; OCR is disabled.
+- Register traceable facts with engineering_add_evidence. Verify evidence only after checking the cited source. Verify requirements only with verified evidence IDs.
+- Never invent dimensions, units, capacities, coordinates or standards. Use source artifacts or reproducible calculations.
+- Use engineering_validate_geometry for 3D axis-aligned bounding-box checks, engineering_validate_route for 2D orthogonal routes, and engineering_validate_ifc for IFC files when relevant.
+- A validation warning or review-required result is not a pass. Repair issues and rerun the relevant check.
+- Complete the validation stage only after every required adapter family has a latest passing registered result. Complete or explicitly skip repair only after validation.
+- Before delivery, call engineering_can_deliver. Do not claim the workflow is deliverable if it reports blockers. Workflow checks are not professional engineering certification.
+
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
 and the key results. That answer is graded together with your files."""
 
@@ -163,7 +179,7 @@ its path and state), the numbers and decisions so far, and what remains to do. B
 
 
 def tool(
-    name: str, description: str, required: list[str], **properties: Any
+    name: str, help_text: str, required: list[str], **properties: Any
 ) -> dict[str, Any]:
   """Builds an OpenAI function-tool definition dictionary.
 
@@ -180,7 +196,7 @@ def tool(
       "type": "function",
       "function": {
           "name": name,
-          "description": description,
+          "description": help_text,
           "parameters": {
               "type": "object",
               "properties": properties,
@@ -237,6 +253,28 @@ TOOLS = [
         replace_all={"type": "boolean"},
     ),
 ]
+ENGINEERING_TOOLS = [
+    tool("engineering_status", "Return the active engineering plan, workflow stages, validation summary and delivery blockers.", []),
+    tool("engineering_instructions", "Return planner-generated instructions for the current or specified stage.", [], stage={"type": "string"}),
+    tool("engineering_add_requirement", "Add a task requirement to the engineering plan.", ["description"], description={"type": "string"}, requirement_type={"type": "string"}, discipline={"type": "string"}, mandatory={"type": "boolean"}),
+    tool("engineering_add_evidence", "Register traceable evidence as unverified. Supply an actual source file and location.", ["evidence_type", "value", "source_file"], evidence_type={"type": "string"}, value={"type": "string"}, source_file={"type": "string"}, source_location={"type": "string"}, extraction_method={"type": "string"}, notes={"type": "array", "items": {"type": "string"}}),
+    tool("engineering_verify_evidence", "Verify evidence only after checking its original source.", ["evidence_id"], evidence_id={"type": "string"}, notes={"type": "array", "items": {"type": "string"}}),
+    tool("engineering_reject_evidence", "Reject evidence and invalidate requirements that depend on it.", ["evidence_id", "reason"], evidence_id={"type": "string"}, reason={"type": "string"}),
+    tool("engineering_mark_evidence_conflicting", "Mark evidence as conflicting and invalidate requirements that depend on it.", ["evidence_id", "reason"], evidence_id={"type": "string"}, reason={"type": "string"}),
+    tool("engineering_verify_requirement", "Verify or unverify a requirement; strict mode requires verified evidence IDs.", ["requirement_id"], requirement_id={"type": "string"}, verified={"type": "boolean"}, evidence_ids={"type": "array", "items": {"type": "string"}}, notes={"type": "array", "items": {"type": "string"}}),
+    tool("engineering_validate_drawings", "Inspect drawing files in the task work directory and register the inventory/extraction report.", []),
+    tool("engineering_validate_geometry", "Run 3D AABB overlap, clearance and optional boundary checks. Do not invent coordinates.", ["boxes"], boxes={"type": "array", "items": {"type": "object", "properties": {"min_x": {"type": "number"}, "min_y": {"type": "number"}, "min_z": {"type": "number"}, "max_x": {"type": "number"}, "max_y": {"type": "number"}, "max_z": {"type": "number"}, "object_id": {"type": "string"}, "object_type": {"type": "string"}, "unit": {"type": "string"}}, "required": ["min_x", "min_y", "min_z", "max_x", "max_y", "max_z"]}}, required_clearance={"type": "number"}, boundary={"type": "object"}),
+    tool("engineering_validate_route", "Calculate and register a 2D orthogonal route around rectangular obstacles; this does not perform capacity sizing.", ["start", "end"], start={"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, end={"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, obstacles={"type": "array", "items": {"type": "object"}}, clearance={"type": "number"}, route_name={"type": "string"}),
+    tool("engineering_validate_ifc", "Validate an IFC file and register its schema/structure report; not proof of engineering correctness.", ["file_path"], file_path={"type": "string"}, run_express={"type": "boolean"}, require_representations={"type": "boolean"}),
+    tool("engineering_stage_start", "Start a workflow stage only when dependencies are satisfied.", ["stage"], stage={"type": "string", "enum": ["evidence", "extract", "design", "route", "generate", "validate", "repair", "deliver"]}),
+    tool("engineering_stage_complete", "Complete a running stage with actual output paths. Validation and delivery stages are gated.", ["stage"], stage={"type": "string", "enum": ["evidence", "extract", "design", "route", "generate", "validate", "repair", "deliver"]}, outputs={"type": "array", "items": {"type": "string"}}),
+    tool("engineering_stage_fail", "Mark a stage failed and record the reason.", ["stage", "error"], stage={"type": "string"}, error={"type": "string"}),
+    tool("engineering_stage_reset", "Reset a stage and every downstream dependent stage after work is invalidated; rerun affected validations.", ["stage"], stage={"type": "string"}),
+    tool("engineering_skip_repair", "Skip repair only after validation is complete; provide a reason.", ["reason"], reason={"type": "string"}),
+    tool("engineering_can_deliver", "Evaluate the strict delivery gate and return blockers. Does not submit files.", []),
+]
+TOOLS += ENGINEERING_TOOLS
+
 MCP_TOOLS = [
     tool(
         "mcp_find",
@@ -893,6 +931,8 @@ class Agent:
   def __init__(self, session: taskbridge.Session):
     self.session = session
     self.tools = list(TOOLS)
+    if PLETaskAdapter is None:
+      self.tools = [t for t in self.tools if not t["function"]["name"].startswith("engineering_")]
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
@@ -909,6 +949,7 @@ class Agent:
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
+    self.engineering = None
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -917,6 +958,31 @@ class Agent:
       The final summary message produced by the agent.
     """
     mcp = await self.connect_mcp()
+    engineering_prompt = ""
+    if PLETaskAdapter is not None:
+      try:
+        self.engineering = PLETaskAdapter(workdir=self.session.workdir)
+        initial = self.engineering.start_task(
+            instruction=self.session.instruction,
+            task_id=os.environ.get("PLE_TASK_ID") or None,
+            inspect_drawings=True,
+        )
+        self.save_engineering_plan()
+        engineering_prompt = self.engineering.system_prompt_addendum()
+        await self.session.log(
+            "engineering plan initialized: "
+            f"{initial['plan'].get('plan_id')}; required validations="
+            f"{initial['plan'].get('required_validations', [])}"
+        )
+      except Exception as exc:
+        self.engineering = None
+        self.tools = [t for t in self.tools if not t["function"]["name"].startswith("engineering_")]
+        await self.session.log(
+            f"engineering coordinator unavailable; base tools remain active: {type(exc).__name__}: {exc}"
+        )
+    else:
+      self.engineering = None
+      await self.session.log("engineering coordinator unavailable: PLETaskAdapter import failed")
     left = self.session.time_left()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
     # short task's time
@@ -932,7 +998,7 @@ class Agent:
                 workdir=self.session.workdir,
                 mcp=mcp,
                 minutes=int(left / 60) if left else "unlimited",
-            ),
+            ) + ("\n\n" + engineering_prompt if engineering_prompt else ""),
         },
         {"role": "user", "content": self.session.instruction},
     ]
@@ -1613,6 +1679,100 @@ class Agent:
         MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
     )
 
+  def save_engineering_plan(self) -> str:
+    """Atomically persist the current engineering plan."""
+    if self.engineering is None or self.engineering.plan is None:
+      raise RuntimeError("Engineering plan is not initialized.")
+    output = posixpath.join(self.session.workdir, "artifacts", "engineering_plan.json")
+    self.engineering.planner.save_plan(self.engineering.plan, output)
+    return output
+
+  def engineering_validation_blockers(self) -> list[str]:
+    """Check latest validation records for every required adapter family."""
+    plan = self.engineering.plan
+    latest = {}
+    for result in plan.validation_results:
+      latest[(result.adapter, result.check_name)] = result
+    blockers = []
+    for adapter in plan.required_validations:
+      records = [r for (family, _), r in latest.items() if family == adapter]
+      if not records:
+        blockers.append(f"Required validation '{adapter}' has not been registered.")
+      for record in records:
+        if record.status != "passed":
+          blockers.append(f"Validation '{adapter}/{record.check_name}' is {record.status}, not passed.")
+    return blockers
+
+  def engineering_tool(self, name: str, args: dict[str, Any]) -> str:
+    """Dispatch one engineering planner/coordinator operation."""
+    if self.engineering is None or self.engineering.plan is None:
+      return "error: engineering coordinator is unavailable or no plan exists"
+    c = self.engineering
+    p = c.planner
+    plan = c.plan
+
+    def dump(value):
+      if hasattr(value, "to_dict"):
+        value = value.to_dict()
+      return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+
+    if name == "engineering_status":
+      result = c.status()
+      result["progress"] = p.get_progress(plan)
+      result["plan_file"] = posixpath.join(self.session.workdir, "artifacts", "engineering_plan.json")
+      return dump(result)
+    if name == "engineering_instructions":
+      return p.generate_agent_instructions(plan, stage=args.get("stage"))
+
+    if name == "engineering_add_requirement":
+      result = p.add_requirement(plan, args["description"], args.get("requirement_type"), args.get("discipline"), mandatory=args.get("mandatory", True))
+    elif name == "engineering_add_evidence":
+      # The model cannot create already-verified evidence in one operation.
+      result = p.add_evidence(plan, args["evidence_type"], args["value"], args["source_file"], args.get("source_location"), args.get("extraction_method"), args.get("notes"), status="unverified")
+    elif name == "engineering_verify_evidence":
+      result = p.verify_evidence(plan, args["evidence_id"], notes=args.get("notes"))
+    elif name == "engineering_reject_evidence":
+      result = p.reject_evidence(plan, args["evidence_id"], args["reason"])
+    elif name == "engineering_mark_evidence_conflicting":
+      result = p.mark_evidence_conflicting(plan, args["evidence_id"], args["reason"])
+    elif name == "engineering_verify_requirement":
+      result = p.verify_requirement(plan, args["requirement_id"], verified=args.get("verified", True), notes=args.get("notes"), evidence_ids=args.get("evidence_ids"))
+    elif name == "engineering_validate_drawings":
+      result = c.validate_drawings()
+    elif name == "engineering_validate_geometry":
+      result = c.validate_geometry(args["boxes"], args.get("required_clearance"), args.get("boundary"))
+    elif name == "engineering_validate_route":
+      result = c.validate_route(tuple(args["start"]), tuple(args["end"]), args.get("obstacles"), args.get("clearance"), args.get("route_name"))
+    elif name == "engineering_validate_ifc":
+      result = c.validate_ifc(self.path(args["file_path"]), args.get("run_express", True), args.get("require_representations", True))
+    elif name == "engineering_stage_start":
+      result = p.start_stage(plan, args["stage"])
+    elif name == "engineering_stage_complete":
+      stage = args["stage"]
+      if stage == "validate":
+        blockers = self.engineering_validation_blockers()
+        if blockers:
+          raise RuntimeError("Cannot complete validation: " + " ".join(blockers))
+      if stage == "deliver":
+        allowed, blockers = c.can_deliver()
+        if not allowed:
+          raise RuntimeError("Delivery gate blocked: " + " ".join(blockers))
+      result = p.complete_stage(plan, stage, outputs=args.get("outputs"))
+    elif name == "engineering_stage_fail":
+      result = p.fail_stage(plan, args["stage"], args["error"])
+    elif name == "engineering_stage_reset":
+      result = p.reset_stage(plan, args["stage"])
+    elif name == "engineering_skip_repair":
+      result = p.mark_repair_not_required(plan, args["reason"])
+    elif name == "engineering_can_deliver":
+      allowed, blockers = c.can_deliver()
+      result = {"can_deliver": allowed, "blocking_reasons": blockers, "status": c.status()}
+    else:
+      return f"error: unknown engineering operation {name}"
+
+    self.save_engineering_plan()
+    return dump(result)
+
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
     """Dispatches a tool call by `name` and returns its clipped text output.
 
@@ -1626,6 +1786,11 @@ class Agent:
     """
     await self.session.log(f"{name} {json.dumps(args)[:400]}")
     try:
+      if name.startswith("engineering_"):
+        try:
+          return clip(self.engineering_tool(name, args))
+        except Exception as exc:
+          return f"error: {type(exc).__name__}: {exc}"
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
         args = json.loads(args) if isinstance(args, str) else args

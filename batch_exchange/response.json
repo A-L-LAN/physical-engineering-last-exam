@@ -1,24 +1,4 @@
 {
-  "request_id": "cb4684e6c38340bfa72bb6935fe95ebe",
-  "completion": {
-    "id": "chatcmpl-4b830a30436e4d3694312a4e2e8a891b",
-    "object": "chat.completion",
-    "model": "gpt-oss-120b",
-    "choices": [
-      {
-        "index": 0,
-        "message": {
-          "role": "assistant",
-          "content": null
-        },
-        "finish_reason": "stop"
-      }
-    ],
-    "usage": {
-      "prompt_tokens": 7378,
-      "completion_tokens": 814,
-      "total_tokens": 8192
-    },
-    "vllm_finish_reason": "length"
-  }
+  "request_id": "5da10db751c54a8f8934c3f347a64570",
+  "error": "HarmonyParseError: No completed assistant messages found in Harmony output.\n\nTraceback (most recent call last):\n  File \"/tmp/ipykernel_93/2233562689.py\", line 116, in process_fixed_request\n    completion = harmony_to_completion(\n        raw_harmony,\n        model=payload.get(\"model\", \"gpt-oss-120b\"),\n    )\n  File \"/tmp/ipykernel_93/154414187.py\", line 368, in harmony_to_completion\n    raise HarmonyParseError(\n        \"No completed assistant messages found in Harmony output.\"\n    )\nHarmonyParseError: No completed assistant messages found in Harmony output.\n"
 }
