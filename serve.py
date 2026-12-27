@@ -167,6 +167,43 @@ PLE ENGINEERING WORKFLOW:
 - A validation warning or review-required result is not a pass. Repair issues and rerun the relevant check.
 - Complete the validation stage only after every required adapter family has a latest passing registered result. Complete or explicitly skip repair only after validation.
 - Before delivery, call engineering_can_deliver. Do not claim the workflow is deliverable if it reports blockers. Workflow checks are not professional engineering certification.
+MANDATORY INITIAL PREFLIGHT — DO NOT SKIP:
+
+Before writing output/solution.py, you MUST:
+
+1. Call engineering_status.
+2. Call engineering_instructions.
+3. Call engineering_validate_drawings.
+4. Read the complete drawing inventory and extraction report.
+5. Inspect the available drawing sheets and reconcile their information.
+6. Register drawing-derived evidence using engineering_add_evidence.
+7. Preserve the original source filename and location for every item of evidence.
+
+Do not claim that drawings cannot be inspected before attempting the drawing inspection tools.
+
+Never invent coordinates, dimensions, equipment locations, elevations, capacities or clearances.
+
+Never create a placeholder or dummy IFC model.
+
+MANDATORY IFC GENERATION AND VALIDATION:
+
+When the task requires an IFC deliverable:
+
+1. Write the actual generation script.
+2. Execute it using the required output path. For this task:
+   python3 output/solution.py output/model.ifc
+3. Check the command exit code.
+4. Confirm that output/model.ifc exists and is non-empty.
+5. Call engineering_validate_ifc with:
+   file_path: output/model.ifc
+   run_express: true
+   require_representations: true
+6. Fix validation errors and regenerate the IFC.
+7. Rerun validation after corrections.
+8. Call engineering_can_deliver and resolve every blocker.
+
+A script that has only been written but never executed is NOT a completed deliverable.
+A successful file write is NOT proof of engineering correctness.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
 and the key results. That answer is graded together with your files."""
@@ -995,6 +1032,8 @@ class Agent:
     self.finish_margin = FINISH_MARGIN_SEC
     self.engineering = None
     self.engineering_workdir: Path | None = None
+    self.engineering_preflight_calls: set[str] = set()
+    self.finalization_nudges = 0
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -1093,6 +1132,67 @@ class Agent:
               ),
           })
           continue
+
+        # Mandatory engineering completion gate.
+        if (
+          self.engineering is not None
+          and (visible(reply.text) or nudges >= 2)
+          ):
+            required_preflight = {
+              "engineering_status",
+              "engineering_instructions",
+              "engineering_validate_drawings",
+              }
+
+            missing = sorted(
+              required_preflight - self.engineering_preflight_calls
+              )
+              
+            allowed, blockers = self.engineering.can_deliver()
+
+            reasons = []
+
+            if missing:
+                reasons.append(
+                    "Mandatory preflight calls not completed: "
+                    + ", ".join(missing)
+                )
+
+            if not allowed:
+                reasons.extend(blockers)
+
+            if reasons:
+                if self.finalization_nudges < 5:
+                    self.finalization_nudges += 1
+
+                    self.messages.append({
+                        "role": "user",
+                        "content": (
+                            "YOUR ENGINEERING TASK IS NOT COMPLETE.\n\n"
+                            "The harness delivery gate found these blockers:\n"
+                            + "\n".join(
+                                "- " + str(reason)
+                                for reason in reasons
+                            )
+                            + "\n\nContinue working. Do not provide a final "
+                            "answer yet. Use the engineering tools, complete "
+                            "the missing stages, execute your solution, "
+                            "validate the actual deliverables and resolve "
+                            "the blockers."
+                        ),
+                    })
+
+                    continue
+
+                return (
+                    "INCOMPLETE: Engineering delivery requirements "
+                    "were not satisfied.\n"
+                    + "\n".join(
+                        "- " + str(reason)
+                        for reason in reasons
+                    )
+                )
+        
         if visible(reply.text) or nudges >= 2:
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
@@ -1943,8 +2043,20 @@ class Agent:
     await self.session.log(f"{name} {json.dumps(args)[:400]}")
     try:
       if name.startswith("engineering_"):
-        try:
-          return clip(await self.engineering_tool(name, args))
+        try:  
+          result = clip(await self.engineering_tool(name, args))
+
+          required_preflight = {
+            "engineering_status",
+            "engineering_instructions",
+            "engineering_validate_drawings",
+            }
+            
+            if name in required_preflight and not result.startswith("error:"):
+              self.engineering_preflight_calls.add(name)
+              
+            return result
+            
         except Exception as exc:
           return f"error: {type(exc).__name__}: {exc}"
       if name == "mcp_call":
