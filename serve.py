@@ -303,42 +303,42 @@ ENGINEERING_TOOLS = [
     tool("engineering_instructions", "Return planner-generated instructions for the current or specified stage.", [], stage={"type": "string"}),
     tool("engineering_add_requirement", "Add a task requirement to the engineering plan.", ["description"], description={"type": "string"}, requirement_type={"type": "string"}, discipline={"type": "string"}, mandatory={"type": "boolean"}),
     tool(
-      "engineering_add_evidence",
-      "Register traceable evidence as unverified. Supply the actual original source file and location. For OCR-derived content use provenance='ocr_candidate', include extraction_method, and provide normalized confidence in the 0.0-1.0 range when available. OCR confidence never verifies an engineering value.",
-      ["evidence_type", "value", "source_file"],
-      evidence_type={"type": "string"},
-      value={"type": "string"},
-      source_file={"type": "string"},
-      source_location={"type": "string"},
-      extraction_method={"type": "string"},
-      notes={
-        "type": "array",
-        "items": {"type": "string"},
+        "engineering_add_evidence",
+        "Register traceable evidence as unverified. Supply the actual original source file and location. For OCR-derived content use provenance='ocr_candidate', include extraction_method, and provide normalized confidence in the 0.0-1.0 range when available. OCR confidence never verifies an engineering value.",
+        ["evidence_type", "value", "source_file"],
+        evidence_type={"type": "string"},
+        value={"type": "string"},
+        source_file={"type": "string"},
+        source_location={"type": "string"},
+        extraction_method={"type": "string"},
+        notes={
+            "type": "array",
+            "items": {"type": "string"},
         },
         confidence={
-          "type": "number",
-          "minimum": 0.0,
-          "maximum": 1.0,
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
         },
         provenance={
-          "type": "string",
-          "enum": [
-            "ocr_candidate",
-            "drawing_extracted",
-            "user_supplied",
-            "unknown",
-         ],
+            "type": "string",
+            "enum": [
+                "ocr_candidate",
+                "drawing_extracted",
+                "user_supplied",
+                "unknown",
+            ],
         },
     ),
     tool(
-      "engineering_verify_evidence",
-      "Verify evidence only after checking the original source. OCR-candidate evidence cannot be verified; independently corroborate the value and register separate evidence instead.",
-      ["evidence_id"],
-      evidence_id={"type": "string"},
-      notes={
-        "type": "array",
-        "items": {"type": "string"},
-      },
+        "engineering_verify_evidence",
+        "Verify evidence only after checking the original source. OCR-candidate evidence cannot be verified; independently corroborate the value and register separate evidence instead.",
+        ["evidence_id"],
+        evidence_id={"type": "string"},
+        notes={
+            "type": "array",
+            "items": {"type": "string"},
+        },
     ),
     tool("engineering_reject_evidence", "Reject evidence and invalidate requirements that depend on it.", ["evidence_id", "reason"], evidence_id={"type": "string"}, reason={"type": "string"}),
     tool("engineering_mark_evidence_conflicting", "Mark evidence as conflicting and invalidate requirements that depend on it.", ["evidence_id", "reason"], evidence_id={"type": "string"}, reason={"type": "string"}),
@@ -1135,63 +1135,63 @@ class Agent:
 
         # Mandatory engineering completion gate.
         if (
-          self.engineering is not None
-          and (visible(reply.text) or nudges >= 2)
-          ):
-            required_preflight = {
+            self.engineering is not None
+            and (visible(reply.text) or nudges >= 2)
+        ):
+          required_preflight = {
               "engineering_status",
               "engineering_instructions",
               "engineering_validate_drawings",
-              }
+          }
 
-            missing = sorted(
+          missing = sorted(
               required_preflight - self.engineering_preflight_calls
-              )
+          )
               
-            allowed, blockers = self.engineering.can_deliver()
+          allowed, blockers = self.engineering.can_deliver()
 
-            reasons = []
+          reasons = []
 
-            if missing:
-                reasons.append(
-                    "Mandatory preflight calls not completed: "
-                    + ", ".join(missing)
+          if missing:
+            reasons.append(
+                "Mandatory preflight calls not completed: "
+                + ", ".join(missing)
+            )
+
+          if not allowed:
+            reasons.extend(blockers)
+
+          if reasons:
+            if self.finalization_nudges < 5:
+              self.finalization_nudges += 1
+
+              self.messages.append({
+                  "role": "user",
+                  "content": (
+                      "YOUR ENGINEERING TASK IS NOT COMPLETE.\n\n"
+                      "The harness delivery gate found these blockers:\n"
+                      + "\n".join(
+                          "- " + str(reason)
+                          for reason in reasons
+                      )
+                      + "\n\nContinue working. Do not provide a final "
+                      "answer yet. Use the engineering tools, complete "
+                      "the missing stages, execute your solution, "
+                      "validate the actual deliverables and resolve "
+                      "the blockers."
+                  ),
+              })
+
+              continue
+
+            return (
+                "INCOMPLETE: Engineering delivery requirements "
+                "were not satisfied.\n"
+                + "\n".join(
+                    "- " + str(reason)
+                    for reason in reasons
                 )
-
-            if not allowed:
-                reasons.extend(blockers)
-
-            if reasons:
-                if self.finalization_nudges < 5:
-                    self.finalization_nudges += 1
-
-                    self.messages.append({
-                        "role": "user",
-                        "content": (
-                            "YOUR ENGINEERING TASK IS NOT COMPLETE.\n\n"
-                            "The harness delivery gate found these blockers:\n"
-                            + "\n".join(
-                                "- " + str(reason)
-                                for reason in reasons
-                            )
-                            + "\n\nContinue working. Do not provide a final "
-                            "answer yet. Use the engineering tools, complete "
-                            "the missing stages, execute your solution, "
-                            "validate the actual deliverables and resolve "
-                            "the blockers."
-                        ),
-                    })
-
-                    continue
-
-                return (
-                    "INCOMPLETE: Engineering delivery requirements "
-                    "were not satisfied.\n"
-                    + "\n".join(
-                        "- " + str(reason)
-                        for reason in reasons
-                    )
-                )
+            )
         
         if visible(reply.text) or nudges >= 2:
           return text or self.session.final_message
@@ -1961,17 +1961,17 @@ class Agent:
       # The planner independently prevents OCR candidates from
       # being promoted to verified evidence.
       result = p.add_evidence(
-        plan,
-        args["evidence_type"],
-        args["value"],
-        args["source_file"],
-        source_location=args.get("source_location"),
-        extraction_method=args.get("extraction_method"),
-        notes=args.get("notes"),
-        status="unverified",
-        confidence=args.get("confidence"),
-        provenance=args.get("provenance"),
-    )
+          plan,
+          args["evidence_type"],
+          args["value"],
+          args["source_file"],
+          source_location=args.get("source_location"),
+          extraction_method=args.get("extraction_method"),
+          notes=args.get("notes"),
+          status="unverified",
+          confidence=args.get("confidence"),
+          provenance=args.get("provenance"),
+      )
     elif name == "engineering_verify_evidence":
       result = p.verify_evidence(plan, args["evidence_id"], notes=args.get("notes"))
     elif name == "engineering_reject_evidence":
@@ -2047,15 +2047,15 @@ class Agent:
           result = clip(await self.engineering_tool(name, args))
 
           required_preflight = {
-            "engineering_status",
-            "engineering_instructions",
-            "engineering_validate_drawings",
-            }
+              "engineering_status",
+              "engineering_instructions",
+              "engineering_validate_drawings",
+          }
             
-            if name in required_preflight and not result.startswith("error:"):
-              self.engineering_preflight_calls.add(name)
+          if name in required_preflight and not result.startswith("error:"):
+            self.engineering_preflight_calls.add(name)
               
-            return result
+          return result
             
         except Exception as exc:
           return f"error: {type(exc).__name__}: {exc}"
