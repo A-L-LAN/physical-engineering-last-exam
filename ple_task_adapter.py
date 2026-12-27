@@ -164,7 +164,7 @@ class PLETaskAdapter:
         temporary.write_bytes(self._json_bytes(payload))
         temporary.replace(path)
 
-        return str(path)
+        return path.relative_to(self.workdir).as_posix()
 
     def _register(
         self,

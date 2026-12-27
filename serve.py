@@ -34,7 +34,10 @@ import os
 import posixpath
 import re
 import sys
+import tempfile
+import traceback
 import types
+from pathlib import Path
 from typing import Any
 
 import openai
@@ -991,6 +994,7 @@ class Agent:
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
     self.engineering = None
+    self.engineering_workdir: Path | None = None
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -1002,13 +1006,17 @@ class Agent:
     engineering_prompt = ""
     if PLETaskAdapter is not None:
       try:
-        self.engineering = PLETaskAdapter(workdir=self.session.workdir)
+        self.engineering_workdir = Path(
+            tempfile.mkdtemp(prefix="ple-engineering-")
+        )
+        await self.sync_engineering_inputs()
+        self.engineering = PLETaskAdapter(workdir=self.engineering_workdir)
         initial = self.engineering.start_task(
             instruction=self.session.instruction,
             task_id=os.environ.get("PLE_TASK_ID") or None,
             inspect_drawings=True,
         )
-        self.save_engineering_plan()
+        await self.save_engineering_plan()
         engineering_prompt = self.engineering.system_prompt_addendum()
         await self.session.log(
             "engineering plan initialized: "
@@ -1017,9 +1025,13 @@ class Agent:
         )
       except Exception as exc:
         self.engineering = None
-        self.tools = [t for t in self.tools if not t["function"]["name"].startswith("engineering_")]
+        self.tools = [
+            t for t in self.tools
+            if not t["function"]["name"].startswith("engineering_")
+        ]
         await self.session.log(
-            f"engineering coordinator unavailable; base tools remain active: {type(exc).__name__}: {exc}"
+            "engineering coordinator initialization failed: "
+            f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
         )
     else:
       self.engineering = None
@@ -1720,13 +1732,89 @@ class Agent:
         MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
     )
 
-  def save_engineering_plan(self) -> str:
-    """Atomically persist the current engineering plan."""
+  async def sync_engineering_inputs(self) -> None:
+    """Copy task files from the remote task container to the local workspace."""
+    if self.engineering_workdir is None:
+      raise RuntimeError("Engineering workspace is not initialized.")
+
+    listing = await self.session.exec(
+        "find . -type f -not -path './artifacts/*' "
+        "-not -path './.git/*' -print",
+        timeout_sec=120,
+    )
+    if listing.get("exit_code") != 0:
+      raise RuntimeError(
+          "Could not list task input files: "
+          + str(listing.get("output", ""))
+      )
+    if listing.get("truncated"):
+      raise RuntimeError("Task input file listing was truncated.")
+
+    copied = 0
+    skipped = []
+    for entry in str(listing.get("output", "")).splitlines():
+      relative = entry.strip()
+      if relative.startswith("./"):
+        relative = relative[2:]
+      parts = Path(relative).parts
+      if not relative or relative.startswith("/") or ".." in parts:
+        continue
+
+      remote_path = posixpath.join(self.session.workdir, relative)
+      try:
+        data = await self.session.read_file(remote_path)
+      except taskbridge.TaskError as exc:
+        skipped.append(f"{relative}: {exc}")
+        continue
+
+      local_path = self.engineering_workdir.joinpath(*parts)
+      local_path.parent.mkdir(parents=True, exist_ok=True)
+      local_path.write_bytes(data)
+      copied += 1
+
+    await self.session.log(
+        f"Engineering workspace copied {copied} task file(s) to "
+        f"{self.engineering_workdir}; skipped {len(skipped)} file(s)."
+    )
+    for warning in skipped[:20]:
+      await self.session.log("Engineering input not copied: " + warning)
+
+  async def sync_engineering_outputs(self) -> None:
+    """Upload the local engineering plan and validation artifacts to the task."""
+    if self.engineering_workdir is None:
+      raise RuntimeError("Engineering workspace is not initialized.")
+
+    local_artifacts = self.engineering_workdir / "artifacts"
+    if not local_artifacts.exists():
+      return
+
+    await self.session.exec("mkdir -p artifacts/validations", timeout_sec=30)
+
+    for local_path in sorted(local_artifacts.rglob("*")):
+      if not local_path.is_file():
+        continue
+      relative = local_path.relative_to(self.engineering_workdir).as_posix()
+      remote_path = posixpath.join(self.session.workdir, relative)
+      await self.session.write_file(remote_path, local_path.read_bytes())
+
+  async def save_engineering_plan(self) -> str:
+    """Persist the plan locally, then upload it into the task container."""
     if self.engineering is None or self.engineering.plan is None:
       raise RuntimeError("Engineering plan is not initialized.")
-    output = posixpath.join(self.session.workdir, "artifacts", "engineering_plan.json")
-    self.engineering.planner.save_plan(self.engineering.plan, output)
-    return output
+    if self.engineering_workdir is None:
+      raise RuntimeError("Engineering workspace is not initialized.")
+
+    local_output = (
+        self.engineering_workdir / "artifacts" / "engineering_plan.json"
+    )
+    local_output.parent.mkdir(parents=True, exist_ok=True)
+    self.engineering.planner.save_plan(
+        self.engineering.plan, str(local_output)
+    )
+    await self.sync_engineering_outputs()
+    return posixpath.join(
+        self.session.workdir, "artifacts", "engineering_plan.json"
+    )
 
   def engineering_validation_blockers(self) -> list[str]:
     """Check latest validation records for every required adapter family."""
@@ -1744,7 +1832,7 @@ class Agent:
           blockers.append(f"Validation '{adapter}/{record.check_name}' is {record.status}, not passed.")
     return blockers
 
-  def engineering_tool(self, name: str, args: dict[str, Any]) -> str:
+  async def engineering_tool(self, name: str, args: dict[str, Any]) -> str:
     """Dispatch one engineering planner/coordinator operation."""
     if self.engineering is None or self.engineering.plan is None:
       return "error: engineering coordinator is unavailable or no plan exists"
@@ -1799,7 +1887,20 @@ class Agent:
     elif name == "engineering_validate_route":
       result = c.validate_route(tuple(args["start"]), tuple(args["end"]), args.get("obstacles"), args.get("clearance"), args.get("route_name"))
     elif name == "engineering_validate_ifc":
-      result = c.validate_ifc(self.path(args["file_path"]), args.get("run_express", True), args.get("require_representations", True))
+      if self.engineering_workdir is None:
+        raise RuntimeError("Engineering workspace is not initialized.")
+      remote_path = self.path(args["file_path"])
+      relative = posixpath.relpath(remote_path, self.session.workdir)
+      if relative == ".." or relative.startswith("../"):
+        raise ValueError("IFC file must be inside the task working directory.")
+      local_path = self.engineering_workdir.joinpath(*Path(relative).parts)
+      local_path.parent.mkdir(parents=True, exist_ok=True)
+      local_path.write_bytes(await self.session.read_file(remote_path))
+      result = c.validate_ifc(
+          str(local_path),
+          args.get("run_express", True),
+          args.get("require_representations", True),
+      )
     elif name == "engineering_stage_start":
       result = p.start_stage(plan, args["stage"])
     elif name == "engineering_stage_complete":
@@ -1825,7 +1926,7 @@ class Agent:
     else:
       return f"error: unknown engineering operation {name}"
 
-    self.save_engineering_plan()
+    await self.save_engineering_plan()
     return dump(result)
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
@@ -1843,7 +1944,7 @@ class Agent:
     try:
       if name.startswith("engineering_"):
         try:
-          return clip(self.engineering_tool(name, args))
+          return clip(await self.engineering_tool(name, args))
         except Exception as exc:
           return f"error: {type(exc).__name__}: {exc}"
       if name == "mcp_call":
