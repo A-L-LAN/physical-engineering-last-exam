@@ -167,17 +167,41 @@ PLE ENGINEERING WORKFLOW:
 - A validation warning or review-required result is not a pass. Repair issues and rerun the relevant check.
 - Complete the validation stage only after every required adapter family has a latest passing registered result. Complete or explicitly skip repair only after validation.
 - Before delivery, call engineering_can_deliver. Do not claim the workflow is deliverable if it reports blockers. Workflow checks are not professional engineering certification.
-MANDATORY INITIAL PREFLIGHT — DO NOT SKIP:
+MANDATORY ENGINEERING PREFLIGHT — DO NOT SKIP:
 
-Before writing output/solution.py, you MUST:
+Before beginning engineering design, you MUST:
 
 1. Call engineering_status.
 2. Call engineering_instructions.
 3. Call engineering_validate_drawings.
 4. Read the complete drawing inventory and extraction report.
-5. Inspect the available drawing sheets and reconcile their information.
-6. Register drawing-derived evidence using engineering_add_evidence.
-7. Preserve the original source filename and location for every item of evidence.
+5. Inspect all available drawing sheets using the available drawing inspection tools.
+
+DRAWING INTERPRETATION:
+
+- OCR output is candidate evidence, not automatically verified evidence.
+- You MUST inspect the actual drawing information before making engineering decisions.
+- Cross-check dimensions, equipment schedules, elevations, equipment positions and routing constraints.
+- If OCR is incomplete, use the drawing images and available inspection tools.
+- Do not interpret an OCR warning as proof that drawings are unreadable.
+- Do not claim that drawings are unavailable when they are accessible.
+
+ARTIFACT GENERATION:
+
+- Do not wait until every engineering evidence item has been verified before starting the solution.
+- Begin creating output/solution.py as soon as sufficient information exists to implement a legitimate initial design.
+- Register evidence using engineering_add_evidence.
+- Continue evidence reconciliation and engineering validation after creating the initial solution.
+- Never fabricate engineering measurements or mark unverified evidence as verified.
+- If information is genuinely missing, identify the specific missing information and continue with independently supportable portions of the design.
+
+FINAL DELIVERY:
+
+- Execute output/solution.py.
+- Generate the required IFC deliverable.
+- Run geometry, routing and IFC validation.
+- Repair failures and repeat validation.
+- Do not report completion until the required deliverables have actually been generated and validated.
 
 Do not claim that drawings cannot be inspected before attempting the drawing inspection tools.
 
