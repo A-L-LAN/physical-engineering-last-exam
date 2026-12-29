@@ -130,6 +130,7 @@ class DrawingEvidence:
     extraction_method: str = "text_extraction"
     confidence: Optional[float] = None
     notes: list[str] = field(default_factory=list)
+    details: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -379,6 +380,15 @@ class DrawingAdapter:
             ],
             "evidence_count": len(all_evidence),
             "evidence": all_evidence,
+            "inspection_metadata": [
+                {
+                    "source_file": result.file.path,
+                    **result.metadata,
+                }
+                for result in results
+                if result.metadata
+            ],
+            "evidence_count": len(all_evidence),
             "warnings": [
                 warning
                 for result in results
@@ -1179,14 +1189,18 @@ class DrawingAdapter:
                         ],
                     )
                 )
-                result.evidence.extend(
-                    self._extract_text_evidence(
-                        extracted,
-                        source_file,
-                        source_location,
-                        "pytesseract",
+                dimension_evidence = self._extract_text_evidence(
+                    extracted,
+                    source_file,
+                    source_location,
+                    "pytesseract",
                     )
-                )
+                self._attach_ocr_dimension_context(
+                    dimension_evidence,
+                    words,
+                    )
+                    
+                result.evidence.extend(dimension_evidence)
 
             if len(extracted.strip()) < self.ocr_min_text_chars:
                 result.warnings.append(
@@ -1214,6 +1228,215 @@ class DrawingAdapter:
             )
             logger.exception("OCR failed for %s (%s)", source_file, source_location)
             return ""
+
+    def _attach_ocr_dimension_context(
+        self,
+        evidence: list[DrawingEvidence],
+        words: list[dict[str, Any]],
+    ) -> None:
+        """
+        Attach OCR line, matched-word confidence and pixel
+        coordinates to extracted dimension candidates.
+            
+        These details are traceability metadata only.
+        They do not verify engineering dimensions.
+        """
+            
+        dimension_pattern = re.compile(
+            r"(?<![\w.])"
+            r"(\d+(?:,\d{3})*(?:\.\d+)?)"
+            r"\s*"
+            r"(mm|cm|m|km|inches|inch|in|ft|feet)"
+            r"(?![\w-])"
+            r"|"
+            r"(?<![\w.])"
+            r"(\d+(?:\.\d+)?)"
+            r"\s*(?:Ø|⌀|ø)",
+            re.IGNORECASE,
+        )
+                
+        # Reconstruct OCR lines from Tesseract's word metadata.
+        grouped: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
+                 
+        for word in words:
+            key = (
+                int(word.get("block_num", 0)),
+                int(word.get("par_num", 0)),
+                int(word.get("line_num", 0)),
+            )
+            grouped.setdefault(key, []).append(word)
+                        
+        candidates: dict[str, list[dict[str, Any]]] = {}
+                
+        for group_key, line_words in grouped.items():
+            line_words.sort(
+                key=lambda item: int(item.get("word_num", 0))
+            )
+                        
+            parts = []
+            spans = []
+            position = 0
+                        
+            for word in line_words:
+                word_text = str(word.get("text", "")).strip()
+                if not word_text:
+                    continue
+                                
+                if parts:
+                    position += 1
+                                
+                start = position
+                end = start + len(word_text)
+                            
+                parts.append(word_text)
+                spans.append({
+                    "start": start,
+                    "end": end,
+                    "word": word,
+                })
+
+                position = end
+
+            line_text = " ".join(parts)
+
+            for match in dimension_pattern.finditer(line_text):
+                matched_text = match.group(0).strip()
+                matched_words = [
+                    span["word"]
+                    for span in spans
+                    if (
+                        span["start"] < match.end()
+                        and span["end"] > match.start()
+                    )
+                ]
+
+                if not matched_words:
+                    continue
+
+                boxes = [
+                    word["bbox"]
+                    for word in matched_words
+                    if isinstance(word.get("bbox"), dict)
+                ]
+
+                if not boxes:
+                    continue
+
+                left = min(box["x"] for box in boxes)
+                top = min(box["y"] for box in boxes)
+                right = max(
+                    box["x"] + box["width"] for box in boxes
+                )
+                bottom = max(
+                    box["y"] + box["height"] for box in boxes
+                )
+
+                confidences = [
+                    float(word["confidence"])
+                    for word in matched_words
+                    if word.get("confidence") is not None
+                ]
+
+                normalized_match = re.sub(
+                    r"\s+", "", matched_text
+                ).lower()
+
+                candidates.setdefault(
+                    normalized_match, []
+                ).append({
+                    "ocr_line": line_text,
+                    "ocr_match": matched_text,
+                    "bbox": {
+                        "x": left,
+                        "y": top,
+                        "width": right - left,
+                        "height": bottom - top,
+                    },
+                    "line_bbox": {
+                        "x": min(
+                            word["bbox"]["x"]
+                            for word in line_words
+                            if isinstance(word.get("bbox"), dict)
+                        ),
+                        "y": min(
+                            word["bbox"]["y"]
+                            for word in line_words
+                            if isinstance(word.get("bbox"), dict)
+                        ),
+                        "width": (
+                            max(
+                                word["bbox"]["x"] + word["bbox"]["width"]
+                                for word in line_words
+                                if isinstance(word.get("bbox"), dict)
+                            )
+                            - min(
+                                word["bbox"]["x"]
+                                for word in line_words
+                                if isinstance(word.get("bbox"), dict)
+                            )
+                        ),
+                        "height": (
+                            max(
+                                word["bbox"]["y"] + word["bbox"]["height"]
+                                for word in line_words
+                                if isinstance(word.get("bbox"), dict)
+                            )
+                            - min(
+                                word["bbox"]["y"]
+                                for word in line_words
+                                if isinstance(word.get("bbox"), dict)
+                            )
+                        ),
+                    },
+                    "coordinate_space": "preprocessed_image_pixels",
+                    "ocr_match_confidence": (
+                        round(
+                            sum(confidences) / len(confidences) / 100.0,
+                            4,
+                        )
+                        if confidences else None
+                    ),
+                    "ocr_group": {
+                        "block_num": group_key[0],
+                        "par_num": group_key[1],
+                        "line_num": group_key[2],
+                    },
+                    "review_required": True,
+                })
+
+        # Attach matching OCR context to existing dimension records.
+        for item in evidence:
+            if item.evidence_type not in {
+                "dimension_with_unit",
+                "dimension_symbol",
+            }:
+                continue
+
+            normalized_value = re.sub(
+                r"\s+", "", str(item.value)
+            ).lower()
+
+            matches = candidates.get(normalized_value, [])
+
+            if not matches:
+                continue
+
+            # If OCR repeats the same dimension, retain all locations
+            # rather than silently choosing one.
+            item.details = {
+                "ocr_matches": matches,
+                "review_required": True,
+            }
+
+            item.confidence = matches[0].get(
+                "ocr_match_confidence"
+            )
+
+            item.notes.append(
+                "OCR context attached. Confidence describes text "
+                "recognition only, not engineering correctness."
+            )
+
 
     def _run_ocr(
         self,
@@ -1269,8 +1492,8 @@ class DrawingAdapter:
                     text,
                     str(path),
                     "Text file",
-                    "plain_text",
-                )
+                    "text_extraction",
+                    )
             )
 
             if path.suffix.lower() == ".csv":
@@ -1355,7 +1578,7 @@ class DrawingAdapter:
                     r"(\d+(?:,\d{3})*(?:\.\d+)?)"
                     r"\s*"
                     r"(mm|cm|m|km|inches|inch|in|ft|feet)"
-                    r"\b",
+                    r"(?![\w-])",
                     re.IGNORECASE,
                 ),
             ),

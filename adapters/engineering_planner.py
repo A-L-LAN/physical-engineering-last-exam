@@ -149,6 +149,7 @@ class EvidenceReference:
     notes: list[str] = field(default_factory=list)
     provenance: str = EvidenceProvenance.UNKNOWN.value
     confidence: Optional[float] = None
+    details: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -994,6 +995,11 @@ class EngineeringPlanner:
                     ),
                     confidence=self._validate_confidence(
                         item.get("confidence")
+                    ),
+                    details=(
+                        dict(item.get("details") or {})
+                        if isinstance(item.get("details"), dict)
+                        else {}
                     ),
                 )
             )
@@ -2065,6 +2071,32 @@ class EngineeringPlanner:
             lines.append(f"  Provenance: {item.provenance}")
             if item.confidence is not None:
                 lines.append(f"  Extraction confidence: {item.confidence:.3f}")
+            if item.details.get("ocr_matches"):
+                for match in item.details["ocr_matches"][:3]:
+                    lines.append(
+                        "  OCR line: "
+                        f"{match.get('ocr_line', '')}"
+                    )
+                    lines.append(
+                        "  OCR matched text: "
+                        f"{match.get('ocr_match', '')}"
+                    )
+                    lines.append(
+                        "  OCR matched-word confidence: "
+                        f"{match.get('ocr_match_confidence')}"
+                    )
+                    lines.append(
+                        "  OCR pixel bounding box: "
+                        f"{match.get('bbox')}"
+                    )
+                    lines.append(
+                        "  OCR coordinate space: "
+                        f"{match.get('coordinate_space')}"
+                    )
+                    lines.append(
+                        "  OCR review required: "
+                        f"{match.get('review_required', True)}"
+                    )
             if item.provenance == EvidenceProvenance.OCR_CANDIDATE.value:
                 lines.append(
                     "  Verification rule: OCR is candidate evidence only; "
