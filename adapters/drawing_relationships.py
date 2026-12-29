@@ -2,14 +2,18 @@
 """
 Cross-sheet drawing relationship analysis for the PLE harness.
 
-The analyzer identifies candidate relationships between drawing sheets
-using filenames and extracted evidence.
+Identifies candidate relationships across architectural, mechanical,
+electrical, fire protection, structural, and plumbing drawings.
 
-Important:
-- Relationships are candidates, not verified engineering facts.
+Engineering safeguards:
+- All relationships remain unverified candidates.
 - OCR pixel coordinates are never treated as engineering coordinates.
-- Matching dimensions do not establish geometric alignment.
-- Conflicting observations are retained rather than resolved automatically.
+- Matching identifiers do not prove spatial coincidence.
+- Matching dimensions do not prove that they describe the same feature.
+- DXF model-space measurements are not compared with explicit-unit values.
+- No shared coordinate system, origin, scale, or orientation is assumed.
+- Ambiguous identifiers are retained and flagged for review.
+- OCR confidence is not treated as engineering verification.
 """
 
 from __future__ import annotations
@@ -21,84 +25,92 @@ from typing import Any
 
 
 class DrawingRelationshipAnalyzer:
-    VERSION = "0.1.0"
+
+    VERSION = "0.4.0"
 
     DISCIPLINE_PATTERNS = {
-        "architectural": (
-            r"\barchitectural\b",
-            r"\barchitecture\b",
-            r"\bfloor\s+plan\b",
-            r"\broom\s+schedule\b",
-            r"\bA[-_ ]\d",
-        ),
-        "mechanical": (
-            r"\bmechanical\b",
+        "architectural": [
+            r"\bARCHITECTURAL\b",
+            r"\bARCH\b",
+            r"\bFLOOR\s*PLAN\b",
+            r"\bREFLECTED\s*CEILING\b",
+            r"\bROOM\s*SCHEDULE\b",
+            r"\bA[-_ ]?\d{2,4}\b",
+        ],
+        "mechanical": [
+            r"\bMECHANICAL\b",
             r"\bHVAC\b",
-            r"\bductwork\b",
-            r"\bchilled\s+water\b",
-            r"\bM[-_ ]\d",
-        ),
-        "electrical": (
-            r"\belectrical\b",
-            r"\blighting\b",
-            r"\bpower\s+plan\b",
-            r"\bE[-_ ]\d",
-        ),
-        "fire_protection": (
-            r"\bfire\s+protection\b",
-            r"\bsprinkler\b",
-            r"\bfire\s+suppression\b",
-            r"\bF[-_ ]\d",
-        ),
-        "structural": (
-            r"\bstructural\b",
-            r"\bfoundation\b",
-            r"\bcolumn\s+layout\b",
-            r"\bS[-_ ]\d",
-        ),
-        "plumbing": (
-            r"\bplumbing\b",
-            r"\bsanitary\b",
-            r"\bwater\s+supply\b",
-            r"\bP[-_ ]\d",
-        ),
+            r"\bAIR\s*HANDLING\b",
+            r"\bDUCTWORK\b",
+            r"\bM[-_ ]?\d{2,4}\b",
+        ],
+        "electrical": [
+            r"\bELECTRICAL\b",
+            r"\bLIGHTING\b",
+            r"\bPOWER\s*PLAN\b",
+            r"\bPANEL\s*SCHEDULE\b",
+            r"\bE[-_ ]?\d{2,4}\b",
+        ],
+        "fire_protection": [
+            r"\bFIRE\s*PROTECTION\b",
+            r"\bFIRE\s*SPRINKLER\b",
+            r"\bSPRINKLER\b",
+            r"\bFIRE\s*ALARM\b",
+            r"\bF[-_ ]?\d{2,4}\b",
+        ],
+        "structural": [
+            r"\bSTRUCTURAL\b",
+            r"\bFOUNDATION\b",
+            r"\bFRAMING\b",
+            r"\bS[-_ ]?\d{2,4}\b",
+        ],
+        "plumbing": [
+            r"\bPLUMBING\b",
+            r"\bDRAINAGE\b",
+            r"\bSANITARY\b",
+            r"\bWATER\s*SUPPLY\b",
+            r"\bP[-_ ]?\d{2,4}\b",
+        ],
     }
 
-    # Explicit references are more useful than generic engineering words.
     IDENTIFIER_PATTERNS = {
         "grid": re.compile(
-            r"\bGRID\s*(?:LINE\s*)?([A-Z]{1,3}\s*[-/]?\s*\d{1,3})\b",
+            r"\bGRID\s*(?:LINE\s*)?"
+            r"([A-Z]{1,3}\s*[-/]?\s*\d{0,3}|\d{1,3}[A-Z]?)\b",
             re.IGNORECASE,
         ),
         "room": re.compile(
-            r"\bROOM\s*(?:NO\.?|NUMBER|ID)?\s*[:#-]?\s*"
-            r"([A-Z0-9][A-Z0-9-]{0,15})\b",
+            r"\bROOM\s*(?:NO\.?|NUMBER|#)?\s*[:#-]?\s*"
+            r"([A-Z0-9][A-Z0-9._-]*)",
             re.IGNORECASE,
         ),
         "equipment": re.compile(
-            r"\b(?:AHU|FCU|RTU|CHWP|PUMP|EF|SF|CU|"
-            r"VAV|MCC|DB|PANEL|FACP)"
-            r"[-_ ]?[A-Z0-9]{1,12}\b",
+            r"\b(AHU|FCU|RTU|CHWP|PUMP|EF|SF|CU|VAV|MCC|DB|PANEL|FACP)"
+            r"\s*[-_]?\s*([A-Z0-9][A-Z0-9._-]*)\b",
             re.IGNORECASE,
         ),
         "drawing_reference": re.compile(
-            r"\b(?:SEE|REFER\s+TO|REF\.?)\s+"
-            r"(?:DWG\.?\s*)?([A-Z]{1,4}[-_ ]\d{2,5}"
-            r"(?:[-_ ]?[A-Z0-9]+)?)\b",
+            r"\b(?:SEE|REFER\s+TO|REF(?:ERENCE)?)\s+"
+            r"(?:DWG\.?\s*)?([AMFESP])[-_ ]?(\d{2,4}[A-Z]?)\b",
             re.IGNORECASE,
         ),
         "elevation": re.compile(
-            r"\b(?:EL|ELEV(?:ATION)?)\s*[:=]?\s*"
-            r"([-+]?\d+(?:\.\d+)?)\s*(MM|M|FT|FEET)?\b",
+            r"\b(?:EL\.?|ELEV(?:ATION)?)\s*[:=]?\s*"
+            r"(-?\d+(?:\.\d+)?)\s*(mm|cm|m|ft|feet|in|inch|inches)?\b",
             re.IGNORECASE,
         ),
     }
 
     DIMENSION_PATTERN = re.compile(
-        r"(?<![\w.])"
-        r"([-+]?\d+(?:,\d{3})*(?:\.\d+)?)"
-        r"\s*(mm|cm|m|km|inches|inch|in|ft|feet)"
-        r"(?![\w-])",
+        r"(?<![A-Z0-9])"
+        r"(-?\d+(?:,\d{3})*(?:\.\d+)?)"
+        r"\s*"
+        r"(millimeters?|millimetres?|mm|"
+        r"centimeters?|centimetres?|cm|"
+        r"meters?|metres?|m|"
+        r"kilometers?|kilometres?|km|"
+        r"inches|inch|in|feet|foot|ft)"
+        r"\b",
         re.IGNORECASE,
     )
 
@@ -107,41 +119,88 @@ class DrawingRelationshipAnalyzer:
         "millimeters": "mm",
         "millimetre": "mm",
         "millimetres": "mm",
+        "mm": "mm",
         "centimeter": "cm",
         "centimeters": "cm",
         "centimetre": "cm",
         "centimetres": "cm",
+        "cm": "cm",
         "meter": "m",
         "meters": "m",
         "metre": "m",
         "metres": "m",
+        "m": "m",
+        "kilometer": "km",
+        "kilometers": "km",
+        "kilometre": "km",
+        "kilometres": "km",
+        "km": "km",
         "inch": "in",
         "inches": "in",
-        "feet": "ft",
+        "in": "in",
         "foot": "ft",
+        "feet": "ft",
+        "ft": "ft",
     }
 
-    def analyze(self, drawing_report: dict[str, Any]) -> dict[str, Any]:
-        evidence = drawing_report.get("evidence", [])
-        files = drawing_report.get("files", [])
+    EQUIPMENT_PREFIXES = (
+        "AHU",
+        "FCU",
+        "RTU",
+        "CHWP",
+        "PUMP",
+        "EF",
+        "SF",
+        "CU",
+        "VAV",
+        "MCC",
+        "DB",
+        "PANEL",
+        "FACP",
+    )
 
-        if not isinstance(evidence, list):
-            evidence = []
+    # ---------------------------------------------------------------
+    # Main analysis
+    # ---------------------------------------------------------------
+
+    def analyze(
+        self,
+        drawing_report: dict[str, Any],
+    ) -> dict[str, Any]:
+
+        if not isinstance(drawing_report, dict):
+            drawing_report = {}
+
+        files = drawing_report.get("files", [])
+        evidence = drawing_report.get("evidence", [])
 
         if not isinstance(files, list):
             files = []
 
+        if not isinstance(evidence, list):
+            evidence = []
+
+        evidence = [
+            item for item in evidence
+            if isinstance(item, dict)
+        ]
+
         sheets = self._build_sheets(files, evidence)
-        identifiers = self._extract_identifiers(evidence)
-        dimensions = self._extract_dimensions(evidence)
+
+        raw_identifiers = self._extract_identifiers(evidence)
+        identifiers = self._aggregate_identifiers(raw_identifiers)
+
+        raw_dimensions = self._extract_dimensions(evidence)
+        dimension_groups = self._group_dimensions(raw_dimensions)
 
         relationships = self._build_relationships(
-            sheets,
             identifiers,
-            dimensions,
+            dimension_groups,
         )
 
-        conflicts = self._find_dimension_conflicts(dimensions)
+        associations = self._build_dimension_associations(
+            dimension_groups
+        )
 
         return {
             "analyzer": "DrawingRelationshipAnalyzer",
@@ -151,73 +210,137 @@ class DrawingRelationshipAnalyzer:
             "sheets": sheets,
             "candidate_relationships": relationships,
             "candidate_identifiers": identifiers,
-            "candidate_dimension_groups": dimensions,
-            "potential_conflicts": conflicts,
+            "candidate_dimension_groups": dimension_groups,
+            "candidate_dimension_associations": associations,
+            "potential_conflicts": [],
+            "conflict_detection_status": (
+                "conservative_no_automatic_conflict_resolution"
+            ),
             "coordinate_compatibility": {
                 "status": "unknown",
                 "reason": (
-                    "The available evidence does not establish "
-                    "a shared coordinate frame, origin, orientation, "
-                    "or transformation between sheets."
+                    "Shared coordinate frame, origin, orientation, scale, "
+                    "and transformations have not been established."
                 ),
                 "pixel_coordinates_used_as_world_coordinates": False,
             },
             "verification_policy": {
                 "relationships_verified": False,
                 "dimensions_verified": False,
+                "dimension_associations_verified": False,
                 "conflicts_resolved": False,
-                "ocr_confidence_is_not_engineering_validation": True,
+                "ocr_confidence_is_engineering_validation": False,
+                "ambiguous_identifiers_retained": True,
             },
             "limitations": [
-                "Filename and text classification can be ambiguous.",
-                "A shared identifier does not prove spatial coincidence.",
-                "Matching dimensions do not prove matching geometry.",
-                "OCR observations require review against the source drawing.",
-                "Scale and coordinate compatibility remain unknown unless "
-                "explicitly established by independent evidence.",
+                "Filename and text-based discipline classification can be ambiguous.",
+                "Shared identifiers do not establish spatial coincidence.",
+                "Matching dimensions do not establish geometric alignment.",
+                "DXF model-space units may be unknown.",
+                "OCR evidence requires review against the original drawing.",
+                "OCR bounding boxes are image-pixel coordinates.",
+                "Drawing scales and coordinate transformations are not inferred.",
+                "Different dimensions are not automatically treated as conflicts.",
+                "Candidate relationships require engineering verification.",
+                "Identifier classification is heuristic and does not establish correctness.",
+                "Ambiguous OCR-derived identifiers are retained for human review.",
             ],
         }
+
+    # ---------------------------------------------------------------
+    # Sheet classification
+    # ---------------------------------------------------------------
 
     def _build_sheets(
         self,
         files: list[dict[str, Any]],
         evidence: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        evidence_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+        evidence_by_file = defaultdict(list)
 
         for item in evidence:
-            source = str(item.get("source_file", ""))
+            source = item.get("source_file")
+
             if source:
-                evidence_by_file[source].append(item)
+                evidence_by_file[str(source)].append(item)
 
         sheets = []
+        seen = set()
 
         for file_info in files:
             if not isinstance(file_info, dict):
                 continue
 
-            source = str(file_info.get("path", ""))
-            name = str(file_info.get("name") or Path(source).name)
-            text_parts = []
+            path = str(
+                file_info.get("path")
+                or file_info.get("name")
+                or ""
+            )
 
-            for item in evidence_by_file.get(source, []):
+            if not path or path in seen:
+                continue
+
+            seen.add(path)
+
+            name = str(
+                file_info.get("name")
+                or Path(path).name
+            )
+
+            extension = str(
+                file_info.get("extension")
+                or Path(path).suffix.lower()
+            )
+
+            file_evidence = evidence_by_file.get(path, [])
+
+            text_parts = [name]
+
+            for item in file_evidence:
                 value = item.get("value")
+
                 if isinstance(value, str):
                     text_parts.append(value)
 
-            searchable = " ".join([name, *text_parts])
-            discipline, reasons = self._classify_discipline(searchable)
+            discipline, classification = self._classify_discipline(
+                "\n".join(text_parts)
+            )
+
+            sheets.append({
+                "source_file": path,
+                "name": name,
+                "extension": extension,
+                "discipline": discipline,
+                "discipline_classification": classification,
+                "evidence_count": len(file_evidence),
+            })
+
+        # Include evidence sources absent from the files inventory.
+        for source, file_evidence in evidence_by_file.items():
+
+            if source in seen:
+                continue
+
+            name = Path(source).name
+
+            text_parts = [name] + [
+                str(item["value"])
+                for item in file_evidence
+                if isinstance(item.get("value"), str)
+            ]
+
+            discipline, classification = self._classify_discipline(
+                "\n".join(text_parts)
+            )
 
             sheets.append({
                 "source_file": source,
                 "name": name,
-                "extension": file_info.get("extension"),
+                "extension": Path(source).suffix.lower(),
                 "discipline": discipline,
-                "classification_confidence": (
-                    "candidate" if discipline != "unknown" else "unknown"
-                ),
-                "classification_reasons": reasons,
-                "evidence_count": len(evidence_by_file.get(source, [])),
+                "discipline_classification": classification,
+                "evidence_count": len(file_evidence),
             })
 
         return sheets
@@ -225,55 +348,83 @@ class DrawingRelationshipAnalyzer:
     def _classify_discipline(
         self,
         text: str,
-    ) -> tuple[str, list[str]]:
-        matches = []
+    ) -> tuple[str, dict[str, Any]]:
+
+        matches = {}
 
         for discipline, patterns in self.DISCIPLINE_PATTERNS.items():
-            reasons = [
+
+            matched = [
                 pattern
                 for pattern in patterns
                 if re.search(pattern, text, re.IGNORECASE)
             ]
 
-            if reasons:
-                matches.append((discipline, reasons))
+            if matched:
+                matches[discipline] = matched
 
         if not matches:
-            return "unknown", []
+            return "unknown", {
+                "confidence": "unknown",
+                "matched_disciplines": [],
+                "reasons": [],
+            }
 
-        # If more than one discipline matches, do not force a winner.
         if len(matches) > 1:
-            return "multi_discipline_or_ambiguous", [
-                f"{discipline}: {', '.join(reasons)}"
-                for discipline, reasons in matches
-            ]
+            return "multi_discipline_or_ambiguous", {
+                "confidence": "ambiguous",
+                "matched_disciplines": list(matches),
+                "reasons": matches,
+            }
 
-        discipline, reasons = matches[0]
-        return discipline, reasons
+        discipline = next(iter(matches))
+
+        return discipline, {
+            "confidence": "candidate",
+            "matched_disciplines": [discipline],
+            "reasons": matches[discipline],
+        }
+
+    # ---------------------------------------------------------------
+    # Identifier extraction
+    # ---------------------------------------------------------------
 
     def _extract_identifiers(
         self,
         evidence: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+
+        identifiers = []
 
         for item in evidence:
+
             value = item.get("value")
+
             if not isinstance(value, str):
                 continue
 
-            source = str(item.get("source_file", ""))
-            location = item.get("source_location")
-            method = item.get("extraction_method", "unknown")
+            evidence_type = str(
+                item.get("evidence_type", "unknown")
+            ).lower()
+
+            extraction_method = item.get(
+                "extraction_method",
+                "unknown",
+            )
+
+            source_confidence = item.get("confidence")
 
             for identifier_type, pattern in self.IDENTIFIER_PATTERNS.items():
+
                 for match in pattern.finditer(value):
-                    if identifier_type == "elevation":
-                        raw = " ".join(
-                            part for part in match.groups() if part
+
+                    if identifier_type in {
+                        "equipment",
+                        "drawing_reference",
+                    }:
+                        raw = (
+                            f"{match.group(1)}-{match.group(2)}"
                         )
-                    elif identifier_type == "equipment":
-                        raw = match.group(0)
                     else:
                         raw = match.group(1)
 
@@ -282,254 +433,771 @@ class DrawingRelationshipAnalyzer:
                     if not normalized:
                         continue
 
-                    groups[(identifier_type, normalized)].append({
-                        "source_file": source,
-                        "source_location": location,
-                        "extraction_method": method,
-                        "original_text": match.group(0),
-                        "evidence_type": item.get("evidence_type"),
+                    quality = self._classify_identifier_candidate(
+                        identifier_type=identifier_type,
+                        identifier=normalized,
+                        evidence_type=evidence_type,
+                        extraction_method=str(extraction_method),
+                        source_confidence=source_confidence,
+                    )
+
+                    identifiers.append({
+                        "identifier_type": identifier_type,
+                        "identifier": normalized,
+                        "source_file": item.get("source_file"),
+                        "source_location": item.get("source_location"),
+                        "evidence_type": evidence_type,
+                        "extraction_method": extraction_method,
+                        "confidence": source_confidence,
+                        "candidate_status": quality["candidate_status"],
+                        "review_required": quality["review_required"],
+                        "review_reasons": quality["review_reasons"],
+                        "classification_basis": quality[
+                            "classification_basis"
+                        ],
+                        "verified": False,
                     })
 
-        output = []
+        return identifiers
 
-        for (kind, identifier), observations in sorted(groups.items()):
-            unique_files = sorted({
+    # ---------------------------------------------------------------
+    # Identifier candidate quality classification
+    # ---------------------------------------------------------------
+
+    @classmethod
+    def _classify_identifier_candidate(
+        cls,
+        identifier_type: str,
+        identifier: str,
+        evidence_type: str,
+        extraction_method: str,
+        source_confidence: Any = None,
+    ) -> dict[str, Any]:
+        """
+        Assess identifier candidate quality.
+
+        This is a heuristic classification only. It does not establish
+        engineering correctness or verification.
+
+        Ambiguous candidates are deliberately retained.
+        """
+
+        reasons = []
+        basis = []
+
+        token = str(identifier).strip().upper()
+
+        if not token:
+            return {
+                "candidate_status": "ambiguous",
+                "review_required": True,
+                "review_reasons": ["empty_identifier"],
+                "classification_basis": "empty_match",
+            }
+
+        basis.append(f"matched_{identifier_type}_pattern")
+
+        # -----------------------------------------------------------
+        # Room identifiers
+        # -----------------------------------------------------------
+
+        if identifier_type == "room":
+
+            if re.fullmatch(r"\d{1,6}[A-Z]?", token):
+                basis.append("numeric_room_identifier")
+
+            elif re.fullmatch(
+                r"[A-Z]{1,2}\d{1,4}[A-Z]?",
+                token,
+            ):
+                basis.append("alphanumeric_room_identifier")
+
+            elif re.fullmatch(r"[A-Z]{1,2}", token):
+                basis.append("short_alpha_room_candidate")
+                reasons.append(
+                    "short_alphabetic_room_identifier_requires_review"
+                )
+
+            else:
+                reasons.append(
+                    "room_identifier_has_unusual_alphabetic_or_compound_form"
+                )
+
+        # -----------------------------------------------------------
+        # Grid identifiers
+        # -----------------------------------------------------------
+
+        elif identifier_type == "grid":
+
+            if re.fullmatch(
+                r"[A-Z]{1,3}-?\d{0,3}",
+                token,
+            ):
+                basis.append("grid_label_pattern")
+
+            elif re.fullmatch(
+                r"\d{1,3}[A-Z]?",
+                token,
+            ):
+                basis.append("numeric_grid_label_pattern")
+
+            else:
+                reasons.append(
+                    "unusual_grid_identifier_format"
+                )
+
+        # -----------------------------------------------------------
+        # Equipment identifiers
+        # -----------------------------------------------------------
+
+        elif identifier_type == "equipment":
+
+            parts = token.split("-", 1)
+
+            if len(parts) == 2:
+
+                prefix, suffix = parts
+
+                basis.append("recognized_equipment_prefix")
+
+                if not suffix:
+                    reasons.append(
+                        "equipment_identifier_missing_suffix"
+                    )
+
+                if len(suffix) > 12:
+                    reasons.append(
+                        "equipment_suffix_unusually_long"
+                    )
+
+                nested_prefix_pattern = (
+                    r"(?:^|[-_])(?:"
+                    + "|".join(cls.EQUIPMENT_PREFIXES)
+                    + r")(?:[-_]|$)"
+                )
+
+                if re.search(
+                    nested_prefix_pattern,
+                    suffix,
+                    re.IGNORECASE,
+                ):
+                    reasons.append(
+                        "multiple_equipment_prefixes_may_indicate_ocr_concatenation"
+                    )
+
+                if not re.search(r"\d", suffix):
+                    reasons.append(
+                        "equipment_suffix_contains_no_digits"
+                    )
+
+            else:
+                reasons.append(
+                    "equipment_identifier_has_unexpected_structure"
+                )
+
+        # -----------------------------------------------------------
+        # Drawing references
+        # -----------------------------------------------------------
+
+        elif identifier_type == "drawing_reference":
+
+            if re.fullmatch(
+                r"[AMFESP]-\d{2,4}[A-Z]?",
+                token,
+            ):
+                basis.append("drawing_number_pattern")
+
+            else:
+                reasons.append(
+                    "unusual_drawing_reference_format"
+                )
+
+        # -----------------------------------------------------------
+        # Elevations
+        # -----------------------------------------------------------
+
+        elif identifier_type == "elevation":
+
+            try:
+                float(token)
+                basis.append("numeric_elevation_value")
+
+            except (TypeError, ValueError):
+                reasons.append(
+                    "elevation_is_not_a_valid_numeric_value"
+                )
+
+        # -----------------------------------------------------------
+        # Extraction quality indicators
+        # -----------------------------------------------------------
+
+        method = str(extraction_method).lower()
+
+        if (
+            "ocr" in method
+            or "tesseract" in method
+        ):
+            basis.append("ocr_extracted_candidate")
+
+        if evidence_type in {
+            "ocr_text",
+            "annotation",
+            "text",
+        }:
+            basis.append("text_evidence")
+
+        if source_confidence is not None:
+
+            try:
+                confidence = float(source_confidence)
+
+                if not 0.0 <= confidence <= 1.0:
+                    reasons.append(
+                        "source_confidence_outside_expected_range"
+                    )
+
+                elif confidence < 0.80:
+                    reasons.append(
+                        "low_extraction_confidence"
+                    )
+
+            except (TypeError, ValueError):
+                reasons.append(
+                    "source_confidence_not_numeric"
+                )
+
+        return {
+            "candidate_status": (
+                "candidate_review"
+                if reasons
+                else "candidate"
+            ),
+            "review_required": bool(reasons),
+            "review_reasons": sorted(set(reasons)),
+            "classification_basis": ";".join(
+                sorted(set(basis))
+            ),
+        }
+
+    # ---------------------------------------------------------------
+    # Identifier aggregation
+    # ---------------------------------------------------------------
+
+    def _aggregate_identifiers(
+        self,
+        identifiers: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+
+        groups = defaultdict(list)
+
+        for item in identifiers:
+
+            key = (
+                item["identifier_type"],
+                item["identifier"],
+            )
+
+            groups[key].append(item)
+
+        result = []
+
+        for (
+            identifier_type,
+            identifier,
+        ), observations in groups.items():
+
+            source_files = sorted({
                 item["source_file"]
                 for item in observations
-                if item["source_file"]
+                if item.get("source_file")
             })
 
-            output.append({
-                "identifier_type": kind,
+            review_reasons = sorted({
+                reason
+                for item in observations
+                for reason in item.get("review_reasons", [])
+            })
+
+            classification_bases = sorted({
+                item.get("classification_basis", "unknown")
+                for item in observations
+            })
+
+            review_required = any(
+                item.get("review_required", False)
+                for item in observations
+            )
+
+            result.append({
+                "identifier_type": identifier_type,
                 "identifier": identifier,
+                "source_files": source_files,
                 "observations": observations,
-                "source_files": unique_files,
-                "cross_sheet_candidate": len(unique_files) > 1,
+                "occurrence_count": len(observations),
+                "cross_sheet_candidate": len(source_files) > 1,
+                "candidate_status": (
+                    "candidate_review"
+                    if review_required
+                    else "candidate"
+                ),
+                "review_required": review_required,
+                "review_reasons": review_reasons,
+                "classification_basis": classification_bases,
                 "verified": False,
             })
 
-        return output
+        return result
+
+    # ---------------------------------------------------------------
+    # Dimension extraction
+    # ---------------------------------------------------------------
 
     def _extract_dimensions(
         self,
         evidence: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+
+        observations = []
+
+        allowed_types = {
+            "dimension",
+            "dimension_with_unit",
+            "dimension_symbol",
+            "annotation",
+            "ocr_text",
+            "text",
+        }
 
         for item in evidence:
+
+            evidence_type = str(
+                item.get("evidence_type", "")
+            ).lower()
+
+            if evidence_type not in allowed_types:
+                continue
+
             value = item.get("value")
+
+            details = item.get("details")
+
+            if not isinstance(details, dict):
+                details = {}
+
+            ocr_matches = details.get("ocr_matches", [])
+
+            if not isinstance(ocr_matches, list):
+                ocr_matches = []
+
+            # -------------------------------------------------------
+            # DXF dimension measurement
+            # -------------------------------------------------------
+
+            if isinstance(value, dict):
+
+                if (
+                    evidence_type != "dimension"
+                    or str(value.get("type", "")).upper() != "DIMENSION"
+                ):
+                    continue
+
+                try:
+                    measurement = float(value.get("measurement"))
+
+                except (TypeError, ValueError):
+                    continue
+
+                if not (
+                    float("-inf") < measurement < float("inf")
+                ):
+                    continue
+
+                observations.append({
+                    "dimension_kind": "dxf_model_measurement",
+                    "value": measurement,
+                    "normalized_value": measurement,
+                    "unit": None,
+                    "unit_status": "unknown",
+                    "comparison_eligible": False,
+                    "source_file": item.get("source_file"),
+                    "source_location": item.get("source_location"),
+                    "extraction_method": item.get(
+                        "extraction_method",
+                        "unknown",
+                    ),
+                    "text_override": value.get("text_override"),
+                    "dimension_style": value.get("style"),
+                    "context_identifiers": [],
+                    "ocr_matches": [],
+                    "cross_sheet_candidate": False,
+                    "verified": False,
+                })
+
+                continue
+
             if not isinstance(value, str):
                 continue
 
+            contexts = self._dimension_context_identifiers(item)
+
             for match in self.DIMENSION_PATTERN.finditer(value):
-                number_text = match.group(1).replace(",", "")
-                unit = match.group(2).lower()
-                unit = self.UNIT_NORMALIZATION.get(unit, unit)
 
                 try:
-                    number = float(number_text)
+                    number = float(
+                        match.group(1).replace(",", "")
+                    )
+
                 except ValueError:
                     continue
 
-                # Keep the number and unit together. Do not silently
-                # convert or compare unlike units.
-                key = (number_text, unit)
+                unit = self.UNIT_NORMALIZATION.get(
+                    match.group(2).lower()
+                )
 
-                groups[key].append({
+                if unit is None:
+                    continue
+
+                observations.append({
+                    "dimension_kind": "explicit_unit",
                     "value": number,
+                    "normalized_value": number,
                     "unit": unit,
-                    "source_file": str(item.get("source_file", "")),
+                    "unit_status": "explicit_in_text",
+                    "comparison_eligible": True,
+                    "source_file": item.get("source_file"),
                     "source_location": item.get("source_location"),
                     "extraction_method": item.get(
-                        "extraction_method", "unknown"
+                        "extraction_method",
+                        "unknown",
                     ),
-                    "evidence_type": item.get("evidence_type"),
-                    "confidence": item.get("confidence"),
-                    "original_text": match.group(0),
+                    "raw_text": match.group(0),
+                    "context_identifiers": contexts,
+                    "ocr_matches": ocr_matches,
+                    "cross_sheet_candidate": False,
+                    "verified": False,
                 })
 
-        output = []
+        return observations
 
-        for (number_text, unit), observations in sorted(groups.items()):
+    # ---------------------------------------------------------------
+    # Dimension context identifiers
+    # ---------------------------------------------------------------
+
+    def _dimension_context_identifiers(
+        self,
+        item: dict[str, Any],
+    ) -> list[dict[str, str]]:
+
+        texts = []
+
+        value = item.get("value")
+
+        if isinstance(value, str):
+            texts.append(value)
+
+        details = item.get("details")
+
+        if isinstance(details, dict):
+
+            matches = details.get("ocr_matches", [])
+
+            if isinstance(matches, list):
+
+                for match in matches:
+
+                    if not isinstance(match, dict):
+                        continue
+
+                    line = match.get("ocr_line")
+
+                    if isinstance(line, str):
+                        texts.append(line)
+
+        contexts = []
+        seen = set()
+
+        for text in texts:
+
+            for identifier_type, pattern in self.IDENTIFIER_PATTERNS.items():
+
+                for match in pattern.finditer(text):
+
+                    if identifier_type in {
+                        "equipment",
+                        "drawing_reference",
+                    }:
+                        raw = (
+                            f"{match.group(1)}-{match.group(2)}"
+                        )
+                    else:
+                        raw = match.group(1)
+
+                    normalized = self._normalize_identifier(raw)
+
+                    key = (
+                        identifier_type,
+                        normalized,
+                    )
+
+                    if not normalized or key in seen:
+                        continue
+
+                    seen.add(key)
+
+                    contexts.append({
+                        "identifier_type": identifier_type,
+                        "identifier": normalized,
+                    })
+
+        return contexts
+
+    # ---------------------------------------------------------------
+    # Dimension grouping
+    # ---------------------------------------------------------------
+
+    def _group_dimensions(
+        self,
+        dimensions: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+
+        groups = defaultdict(list)
+
+        for item in dimensions:
+
+            key = (
+                item["dimension_kind"],
+                item["normalized_value"],
+                item["unit"],
+            )
+
+            groups[key].append(item)
+
+        result = []
+
+        for (
+            dimension_kind,
+            normalized_value,
+            unit,
+        ), observations in groups.items():
+
             source_files = sorted({
                 item["source_file"]
                 for item in observations
-                if item["source_file"]
+                if item.get("source_file")
             })
 
-            output.append({
-                "value": float(number_text),
+            if dimension_kind == "dxf_model_measurement":
+                unit_status = "unknown"
+                comparison_eligible = False
+
+            else:
+                unit_status = "explicit_in_text"
+                comparison_eligible = True
+
+            result.append({
+                "dimension_kind": dimension_kind,
+                "value": normalized_value,
+                "normalized_value": normalized_value,
                 "unit": unit,
+                "unit_status": unit_status,
+                "comparison_eligible": comparison_eligible,
                 "observations": observations,
                 "source_files": source_files,
+                "occurrence_count": len(observations),
                 "cross_sheet_candidate": len(source_files) > 1,
                 "verified": False,
-                "interpretation": (
-                    "Repeated dimension text candidate; its engineering "
-                    "meaning and geometric location are not established."
-                ),
             })
 
-        return output
+        return result
+
+    # ---------------------------------------------------------------
+    # Candidate relationships
+    # ---------------------------------------------------------------
 
     def _build_relationships(
         self,
-        sheets: list[dict[str, Any]],
         identifiers: list[dict[str, Any]],
-        dimensions: list[dict[str, Any]],
+        dimension_groups: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        known_files = {
-            sheet["source_file"]: sheet
-            for sheet in sheets
-            if sheet.get("source_file")
-        }
 
         relationships = []
 
         for identifier in identifiers:
-            source_files = [
-                path for path in identifier["source_files"]
-                if path in known_files
-            ]
 
-            if len(source_files) < 2:
+            if not identifier.get("cross_sheet_candidate"):
                 continue
 
             relationships.append({
                 "relationship_type": "shared_identifier",
                 "identifier_type": identifier["identifier_type"],
                 "identifier": identifier["identifier"],
-                "source_files": source_files,
-                "disciplines": sorted({
-                    known_files[path]["discipline"]
-                    for path in source_files
-                }),
-                "supporting_observations": identifier["observations"],
+                "source_files": identifier["source_files"],
+                "occurrence_count": identifier["occurrence_count"],
                 "confidence": "candidate",
+                "candidate_status": identifier.get(
+                    "candidate_status",
+                    "candidate",
+                ),
+                "review_required": identifier.get(
+                    "review_required",
+                    False,
+                ),
+                "review_reasons": identifier.get(
+                    "review_reasons",
+                    [],
+                ),
                 "verified": False,
                 "interpretation": (
-                    "The same identifier was extracted from multiple "
-                    "sheets. Confirm that the references denote the "
-                    "same physical or documented element."
+                    "The same identifier occurs in multiple drawing "
+                    "sources. Spatial coincidence has not been established."
                 ),
             })
 
-        for dimension in dimensions:
-            source_files = [
-                path for path in dimension["source_files"]
-                if path in known_files
-            ]
+        for group in dimension_groups:
 
-            if len(source_files) < 2:
+            if (
+                group["dimension_kind"] != "explicit_unit"
+                or not group["cross_sheet_candidate"]
+            ):
                 continue
 
             relationships.append({
                 "relationship_type": "repeated_dimension_text",
-                "value": dimension["value"],
-                "unit": dimension["unit"],
-                "source_files": source_files,
-                "supporting_observations": dimension["observations"],
+                "value": group["value"],
+                "unit": group["unit"],
+                "source_files": group["source_files"],
+                "occurrence_count": group["occurrence_count"],
                 "confidence": "candidate",
                 "verified": False,
                 "interpretation": (
-                    "The same dimension text occurs on multiple sheets. "
-                    "This is not proof that the dimension describes the "
-                    "same feature or geometry."
+                    "The same explicit-unit dimension appears in multiple "
+                    "drawing sources. The physical feature represented by "
+                    "each observation has not been established."
                 ),
             })
 
         return relationships
+
+    # ---------------------------------------------------------------
+    # Dimension-identifier associations
+    # ---------------------------------------------------------------
+
+    def _build_dimension_associations(
+        self,
+        dimension_groups: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+
+        grouped = defaultdict(list)
+
+        for dimension_group in dimension_groups:
+
+            for observation in dimension_group["observations"]:
+
+                for context in observation.get(
+                    "context_identifiers",
+                    [],
+                ):
+
+                    key = (
+                        context["identifier_type"],
+                        context["identifier"],
+                    )
+
+                    grouped[key].append({
+                        "dimension": {
+                            "dimension_kind": dimension_group[
+                                "dimension_kind"
+                            ],
+                            "value": dimension_group["value"],
+                            "unit": dimension_group["unit"],
+                        },
+                        "source_file": observation.get("source_file"),
+                        "source_location": observation.get(
+                            "source_location"
+                        ),
+                        "extraction_method": observation.get(
+                            "extraction_method"
+                        ),
+                        "ocr_matches": observation.get(
+                            "ocr_matches",
+                            [],
+                        ),
+                    })
+
+        associations = []
+
+        for (
+            identifier_type,
+            identifier,
+        ), observations in grouped.items():
+
+            source_files = sorted({
+                item["source_file"]
+                for item in observations
+                if item.get("source_file")
+            })
+
+            associations.append({
+                "identifier_type": identifier_type,
+                "identifier": identifier,
+                "source_files": source_files,
+                "observations": observations,
+                "occurrence_count": len(observations),
+                "cross_sheet_candidate": len(source_files) > 1,
+                "confidence": "candidate",
+                "verified": False,
+                "interpretation": (
+                    "Identifier and dimension occur in the same extracted "
+                    "text context. This does not prove a physical or "
+                    "geometric association."
+                ),
+            })
+
+        return associations
+
+    # ---------------------------------------------------------------
+    # Conflict handling
+    # ---------------------------------------------------------------
 
     def _find_dimension_conflicts(
         self,
         dimensions: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
         """
-        Detect only narrow candidate conflicts.
+        Deliberately conservative.
 
-        A conflict is reported when the same explicit identifier is
-        mentioned in evidence text containing different dimensions.
-        The analyzer does not infer that unrelated dimensions conflict.
+        Different dimensions may describe different features, views,
+        orientations, or locations. A conflict cannot be established
+        from a shared room or equipment identifier alone.
         """
-        by_identifier: dict[
-            tuple[str, str], list[dict[str, Any]]
-        ] = defaultdict(list)
 
-        for item in dimensions:
-            for observation in item["observations"]:
-                source = observation.get("source_file", "")
-                original = observation.get("original_text", "")
+        return []
 
-                # This is deliberately conservative. A dimension without
-                # an explicit contextual identifier cannot be assigned
-                # to a room, grid, or equipment item.
-                context_key = self._dimension_context(
-                    observation.get("source_file", ""),
-                    observation.get("source_location"),
-                )
-
-                if not context_key:
-                    continue
-
-                by_identifier[(context_key, item["unit"])].append({
-                    "value": item["value"],
-                    "unit": item["unit"],
-                    "source_file": source,
-                    "source_location": observation.get("source_location"),
-                    "original_text": original,
-                })
-
-        conflicts = []
-
-        for (context, unit), observations in by_identifier.items():
-            values = sorted({
-                item["value"] for item in observations
-            })
-
-            if len(values) < 2:
-                continue
-
-            source_files = sorted({
-                item["source_file"] for item in observations
-            })
-
-            if len(source_files) < 2:
-                continue
-
-            conflicts.append({
-                "conflict_type": "different_dimension_values_same_context",
-                "context": context,
-                "unit": unit,
-                "candidate_values": values,
-                "observations": observations,
-                "source_files": source_files,
-                "status": "unresolved_candidate",
-                "verified": False,
-                "interpretation": (
-                    "Different dimension values were extracted from "
-                    "the same source location label across sheets. "
-                    "Review the original drawings before determining "
-                    "whether this is a real design conflict."
-                ),
-            })
-
-        return conflicts
-
-    @staticmethod
     def _dimension_context(
-        source_file: str,
-        source_location: Any,
-    ) -> str | None:
-        """
-        Do not invent shared context from a filename or page number.
-
-        A future implementation can use explicit room, grid, or
-        equipment identifiers extracted from the same evidence block.
-        """
+        self,
+        item: dict[str, Any],
+    ) -> None:
+        """Spatial context is intentionally unresolved."""
         return None
 
+    # ---------------------------------------------------------------
+    # Utilities
+    # ---------------------------------------------------------------
+
     @staticmethod
-    def _normalize_identifier(value: str) -> str:
-        value = re.sub(r"\s+", "", value.upper())
-        value = value.strip("-_/")
-        return value
+    def _normalize_identifier(
+        value: Any,
+    ) -> str:
+
+        if value is None:
+            return ""
+
+        normalized = re.sub(
+            r"\s+",
+            "",
+            str(value).upper(),
+        )
+
+        return normalized.strip(
+            " \t\r\n:;,.()[]{}"
+        )

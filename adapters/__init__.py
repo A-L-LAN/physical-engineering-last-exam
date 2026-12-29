@@ -54,6 +54,8 @@ from .repair_adapter import (
     RepairLimitReached,    
 )
 
+from .drawing_relationships import DrawingRelationshipAnalyzer
+
 __version__ = "0.1.0"
 
 __all__ = [

@@ -45,6 +45,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
+from .drawing_relationships import DrawingRelationshipAnalyzer
 
 
 logger = logging.getLogger(__name__)
@@ -210,6 +211,7 @@ class DrawingAdapter:
         self.ocr_min_text_chars = ocr_min_text_chars
         self.ocr_min_confidence = float(ocr_min_confidence)
         self.ocr_page_segmentation_mode = int(ocr_page_segmentation_mode)
+        self.relationship_analyzer = DrawingRelationshipAnalyzer()
 
     # ========================================================
     # Public API
@@ -408,7 +410,8 @@ class DrawingAdapter:
                 for result in results
             ),
         }
-
+        # Add cross-sheet relationship analysis.
+        report["relationships"] = self.relationship_analyzer.analyze(report)
         return report
 
     def save_report(
