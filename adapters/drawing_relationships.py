@@ -26,7 +26,7 @@ from typing import Any
 
 class DrawingRelationshipAnalyzer:
 
-    VERSION = "0.4.0"
+    VERSION = "0.7.0"
 
     DISCIPLINE_PATTERNS = {
         "architectural": [
@@ -73,6 +73,36 @@ class DrawingRelationshipAnalyzer:
         ],
     }
 
+    ROOM_IDENTIFIER_EXCLUSIONS = frozenset({
+        "OUTLINE",
+        "SCHEDULE",
+        "NUMBER",
+        "DESCRIPTION",
+        "AREA",
+        "NAME",
+        "FINISH",
+        "TYPE",
+        "PLAN",
+        "LAYOUT",
+        "AS",
+    })
+
+    GRID_IDENTIFIER_EXCLUSIONS = frozenset({
+        "PER",
+        "IS",
+    })
+
+    GRID_DIMENSION_UNIT_PATTERN = re.compile(
+        r"^\s*(?:"
+        r"millimeters?|millimetres?|mm|"
+        r"centimeters?|centimetres?|cm|"
+        r"meters?|metres?|m|"
+        r"kilometers?|kilometres?|km|"
+        r"inches|inch|in|feet|foot|ft"
+        r")\b",
+        re.IGNORECASE,
+    )
+
     IDENTIFIER_PATTERNS = {
         "grid": re.compile(
             r"\bGRID\s*(?:LINE\s*)?"
@@ -86,7 +116,8 @@ class DrawingRelationshipAnalyzer:
         ),
         "equipment": re.compile(
             r"\b(AHU|FCU|RTU|CHWP|PUMP|EF|SF|CU|VAV|MCC|DB|PANEL|FACP)"
-            r"\s*[-_]?\s*([A-Z0-9][A-Z0-9._-]*)\b",
+            r"\s*[-_]?\s*"
+            r"([A-Z]?\d[A-Z0-9._-]*)\b",
             re.IGNORECASE,
         ),
         "drawing_reference": re.compile(
@@ -158,6 +189,16 @@ class DrawingRelationshipAnalyzer:
         "PANEL",
         "FACP",
     )
+
+    IDENTIFIER_CONFIDENCE_THRESHOLDS = {
+        "drawing_reference": 0.70,
+        "equipment": 0.70,
+        "grid": 0.80,
+        "room": 0.80,
+        "elevation": 0.80,
+    }
+
+    DEFAULT_IDENTIFIER_CONFIDENCE_THRESHOLD = 0.80
 
     # ---------------------------------------------------------------
     # Main analysis
@@ -231,6 +272,13 @@ class DrawingRelationshipAnalyzer:
                 "conflicts_resolved": False,
                 "ocr_confidence_is_engineering_validation": False,
                 "ambiguous_identifiers_retained": True,
+                "identifier_confidence_thresholds": dict(
+                    self.IDENTIFIER_CONFIDENCE_THRESHOLDS
+                ),
+                "default_identifier_confidence_threshold": (
+                    self.DEFAULT_IDENTIFIER_CONFIDENCE_THRESHOLD
+                ),
+                "confidence_thresholds_are_heuristic": True,
             },
             "limitations": [
                 "Filename and text-based discipline classification can be ambiguous.",
@@ -243,6 +291,7 @@ class DrawingRelationshipAnalyzer:
                 "Different dimensions are not automatically treated as conflicts.",
                 "Candidate relationships require engineering verification.",
                 "Identifier classification is heuristic and does not establish correctness.",
+                "Identifier confidence thresholds are provisional screening heuristics.",
                 "Ambiguous OCR-derived identifiers are retained for human review.",
             ],
         }
@@ -388,6 +437,398 @@ class DrawingRelationshipAnalyzer:
     # ---------------------------------------------------------------
     # Identifier extraction
     # ---------------------------------------------------------------
+    @staticmethod
+    def _match_ocr_identifier_occurrences(
+        identifier: str,
+        words: list[dict[str, Any]],
+        allow_spatial: bool = False,
+    ) -> list[dict[str, Any]]:
+        """
+        Match an identifier against Tesseract word-level OCR records.
+
+        Matching is performed on alphanumeric characters so that
+        identifiers split across OCR words or separated by punctuation
+        can still be located.
+
+        Returned confidence is OCR recognition confidence only.
+        It is not engineering verification.
+        """
+
+        target = re.sub(
+            r"[^A-Z0-9]",
+            "",
+            str(identifier).upper(),
+        )
+
+        if not target:
+            return []
+
+        grouped: dict[
+            tuple[int, int, int],
+            list[tuple[int, dict[str, Any]]],
+        ] = {}
+
+        for index, word in enumerate(words):
+            key = (
+                int(word.get("block_num", 0)),
+                int(word.get("par_num", 0)),
+                int(word.get("line_num", 0)),
+            )
+            grouped.setdefault(key, []).append((index, word))
+
+        occurrences = []
+
+        for group_key, indexed_words in grouped.items():
+            indexed_words.sort(
+                key=lambda entry: int(
+                    entry[1].get("word_num", 0)
+                )
+            )
+
+            canonical_chars = []
+            character_word_indices = []
+
+            for original_index, word in indexed_words:
+                word_text = str(word.get("text", ""))
+
+                for character in word_text.upper():
+                    if character.isalnum():
+                        canonical_chars.append(character)
+                        character_word_indices.append(original_index)
+
+            line_canonical = "".join(canonical_chars)
+
+            if not line_canonical:
+                continue
+
+            search_from = 0
+
+            while True:
+                start = line_canonical.find(
+                    target,
+                    search_from,
+                )
+
+                if start < 0:
+                    break
+
+                end = start + len(target)
+
+
+                # Reject a match embedded inside the same OCR word.
+                #
+                # A neighboring character only invalidates the match if it belongs
+                # to the same OCR token. Separate OCR words are valid boundaries.
+                first_word_index = character_word_indices[start]
+                last_word_index = character_word_indices[end - 1]
+
+                left_is_alphanumeric = (
+                    start > 0
+                    and line_canonical[start - 1].isalnum()
+                    and character_word_indices[start - 1] == first_word_index
+                )
+                right_is_alphanumeric = (
+                    end < len(line_canonical)
+                    and line_canonical[end].isalnum()
+                    and character_word_indices[end] == last_word_index
+                )
+
+                if left_is_alphanumeric or right_is_alphanumeric:
+                    search_from = start + 1
+                    continue
+
+                matched_indices = list(dict.fromkeys(
+                    character_word_indices[start:end]
+                ))
+
+                matched_words = [
+                    word
+                    for original_index, word in indexed_words
+                    if original_index in matched_indices
+                ]
+
+                confidences = [
+                    float(word["confidence"])
+                    for word in matched_words
+                    if word.get("confidence") is not None
+                ]
+
+                boxes = [
+                    word.get("bbox", {})
+                    for word in matched_words
+                    if isinstance(word.get("bbox"), dict)
+                ]
+
+                bbox = None
+
+                if boxes:
+                    left = min(
+                        int(box.get("x", 0))
+                        for box in boxes
+                    )
+                    top = min(
+                        int(box.get("y", 0))
+                        for box in boxes
+                    )
+                    right = max(
+                        int(box.get("x", 0))
+                        + int(box.get("width", 0))
+                        for box in boxes
+                    )
+                    bottom = max(
+                        int(box.get("y", 0))
+                        + int(box.get("height", 0))
+                        for box in boxes
+                    )
+
+                    bbox = {
+                        "x": left,
+                        "y": top,
+                        "width": right - left,
+                        "height": bottom - top,
+                    }
+
+                occurrences.append({
+                    "ocr_group": {
+                        "block_num": group_key[0],
+                        "par_num": group_key[1],
+                        "line_num": group_key[2],
+                    },
+                    "ocr_line_text": " ".join(
+                        str(word.get("text", ""))
+                        for _, word in indexed_words
+                    ),
+                    "ocr_word_indices": matched_indices,
+                    "ocr_word_texts": [
+                        str(word.get("text", ""))
+                        for word in matched_words
+                    ],
+                    "ocr_word_confidences": confidences,
+                    "ocr_match_confidence": (
+                        round(
+                            sum(confidences)
+                            / len(confidences)
+                            / 100.0,
+                            4,
+                        )
+                        if confidences else None
+                    ),
+                    "ocr_bbox": bbox,
+                    "coordinate_space": (
+                        "preprocessed_image_pixels"
+                    ),
+                    "review_required": True,
+                    "verified": False,
+                })
+
+                # Advance by one to retain overlapping matches.
+                search_from = start + 1
+
+        # -----------------------------------------------------------
+        # Spatial OCR reconstruction
+        # -----------------------------------------------------------
+        # This stage is deliberately restricted to two adjacent
+        # OCR tokens from different Tesseract groups.
+        #
+        # It does not perform character substitutions or corrections.
+        # Spatial matches are always unverified candidates.
+        spatial_occurrences = []
+                
+        if allow_spatial:
+            spatial_words = []
+                    
+            for index, word in enumerate(words):
+                token = re.sub(
+                    r"[^A-Z0-9]",
+                    "",
+                    str(word.get("text", "")).upper(),
+                )
+                        
+                bbox = word.get("bbox")
+                        
+                if not token or not isinstance(bbox, dict):
+                    continue
+                            
+                try:
+                    x = int(bbox["x"])
+                    y = int(bbox["y"])
+                    width = int(bbox["width"])
+                    height = int(bbox["height"]) 
+                except (KeyError, TypeError, ValueError):
+                    continue
+                            
+                if width <= 0 or height <= 0:
+                    continue
+                            
+                spatial_words.append({
+                    "index": index,
+                    "token": token,
+                    "text": str(word.get("text", "")),
+                    "confidence": word.get("confidence"),
+                    "bbox": {
+                        "x": x,
+                        "y": y,
+                        "width": width,
+                        "height": height,     
+                    },
+                    "group": (
+                        int(word.get("block_num", 0)),
+                        int(word.get("par_num", 0)),
+                        int(word.get("line_num", 0)),
+                    ),
+                })
+
+            spatial_words.sort(
+                key=lambda item: (
+                    item["bbox"]["y"],
+                    item["bbox"]["x"],
+                )
+            )
+
+            existing_index_pairs = {
+                tuple(item["ocr_word_indices"])
+                for item in occurrences
+                if len(item["ocr_word_indices"]) == 2
+            }
+
+            for left_index, left in enumerate(spatial_words):
+                for right in spatial_words[left_index + 1:]:
+                    left_box = left["bbox"]
+                    right_box = right["bbox"]
+
+                    # Only consider tokens in different OCR groups.
+                    if left["group"] == right["group"]:
+                        continue
+
+                    # Require strict left-to-right ordering.
+                    horizontal_gap = (
+                        right_box["x"]
+                        - (
+                            left_box["x"]
+                            + left_box["width"]
+                        )
+                    )
+
+                    if horizontal_gap < 0:
+                        continue
+
+                    # Reject tokens that are too far apart.
+                    reference_height = max(
+                        left_box["height"],
+                        right_box["height"],
+                    )
+
+                    if horizontal_gap > 1.5 * reference_height:
+                        continue
+
+                    left_center_y = (
+                        left_box["y"]
+                        + left_box["height"] / 2
+                    )
+
+                    right_center_y = (
+                        right_box["y"]
+                        + right_box["height"] / 2
+                    )
+
+                    vertical_center_delta = abs(
+                        left_center_y - right_center_y
+                    )
+
+                    # Require close vertical alignment.
+                    if vertical_center_delta > (
+                        0.5 * reference_height
+                    ):
+                        continue
+
+                    combined = left["token"] + right["token"]
+
+                    if combined != target:
+                        continue
+
+                    matched_indices = (
+                        left["index"],
+                        right["index"],
+                    )
+
+                    if matched_indices in existing_index_pairs:
+                        continue
+
+                    matched = [left, right]
+
+                    confidences = [
+                        float(item["confidence"])
+                        for item in matched
+                        if item["confidence"] is not None
+                    ]
+
+                    left_edge = left_box["x"]
+                    top_edge = min(
+                        left_box["y"],
+                        right_box["y"],
+                    )
+
+                    right_edge = (
+                        right_box["x"] + right_box["width"]
+                    )
+
+                    bottom_edge = max(
+                        left_box["y"] + left_box["height"],
+                        right_box["y"] + right_box["height"],
+                    )
+
+                    spatial_occurrences.append({
+                        "ocr_group": None,
+                        "ocr_groups": [
+                            {
+                                "block_num": item["group"][0],
+                                "par_num": item["group"][1],
+                                "line_num": item["group"][2],
+                            }
+                            for item in matched
+                        ],
+                        "ocr_line_text": (
+                            f"{left['text']} {right['text']}"
+                        ),
+                        "ocr_word_indices": list(matched_indices),
+                        "ocr_word_texts": [
+                            left["text"],
+                            right["text"],
+                        ],
+                        "ocr_word_confidences": confidences,
+                        "ocr_match_confidence": (
+                            round(
+                                sum(confidences)
+                                / len(confidences)
+                                / 100.0,
+                                4,
+                            )
+                            if confidences else None
+                        ),
+                        "ocr_bbox": {
+                            "x": left_edge,
+                            "y": top_edge,
+                            "width": right_edge - left_edge,
+                            "height": bottom_edge - top_edge,
+                        },
+                        "ocr_match_method": (
+                            "spatial_adjacent_tokens"
+                        ),
+                        "ocr_horizontal_gap_px": horizontal_gap,
+                        "ocr_vertical_center_delta_px": round(
+                            vertical_center_delta,
+                            2,
+                        ),
+                        "coordinate_space": (
+                            "preprocessed_image_pixels"
+                        ),
+                        "review_required": True,
+                        "verified": False,
+                    })
+
+                    existing_index_pairs.add(matched_indices)
+
+        return occurrences + spatial_occurrences
 
     def _extract_identifiers(
         self,
@@ -412,7 +853,35 @@ class DrawingRelationshipAnalyzer:
                 "unknown",
             )
 
-            source_confidence = item.get("confidence")
+            page_ocr_confidence = item.get("confidence")
+
+            details = item.get("details") or {}
+
+            is_ocr_text = (
+                evidence_type == "ocr_text"
+                and str(extraction_method).lower() == "pytesseract"
+            )
+
+            ocr_words = (
+                details.get("ocr_words", [])
+                if isinstance(details, dict)
+                else []
+            )
+
+            if not isinstance(ocr_words, list):
+                ocr_words = []
+
+            # Maintain an independent occurrence counter for each
+            # identifier type and normalized value in this evidence.
+            occurrence_counters: dict[
+                tuple[str, str],
+                int,
+            ] = {}
+
+            occurrence_cache: dict[
+                tuple[str, str],
+                list[dict[str, Any]],
+            ] = {}
 
             for identifier_type, pattern in self.IDENTIFIER_PATTERNS.items():
 
@@ -433,30 +902,220 @@ class DrawingRelationshipAnalyzer:
                     if not normalized:
                         continue
 
+                    if (
+                        identifier_type == "room"
+                        and normalized.upper()
+                        in self.ROOM_IDENTIFIER_EXCLUSIONS
+                    ):
+                    
+                        continue
+                        
+                    if identifier_type == "grid":
+                        if normalized.upper() in self.GRID_IDENTIFIER_EXCLUSIONS:
+                            continue
+                            
+                        # A number immediately followed by a measurement unit is
+                        # dimension evidence, not automatically a grid-line label.
+                        trailing_text = value[match.end():]
+                        
+                        if self.GRID_DIMENSION_UNIT_PATTERN.match(trailing_text):
+                            continue
+
+                    occurrence_key = (
+                        identifier_type,
+                        normalized,
+                    )
+
+                    occurrence_index = occurrence_counters.get(
+                        occurrence_key,
+                        0,
+                    )
+
+                    occurrence_counters[occurrence_key] = (
+                        occurrence_index + 1
+                    )
+
+                    
+                    ocr_occurrence = None
+                    identifier_ocr_confidence = None
+                    ocr_match_ambiguous = False
+                    
+                    if is_ocr_text:
+                        if occurrence_key not in occurrence_cache:
+                            occurrence_cache[occurrence_key] = (
+                                self._match_ocr_identifier_occurrences(
+                                    normalized,
+                                    ocr_words,
+                                    allow_spatial=(identifier_type == "equipment"
+                                    ),
+                                )
+                            )
+                                
+                        available_occurrences = occurrence_cache[
+                            occurrence_key
+                        ]
+                            
+                        # Count occurrences of this normalized identifier in the
+                        # extracted OCR text. Do not assume this count matches the
+                        # number or ordering of word-level OCR occurrences.
+                        text_occurrence_count = 0
+                        
+                        for candidate_match in pattern.finditer(value):
+                            if identifier_type in {
+                                "equipment",
+                                "drawing_reference",
+                            }:
+                                candidate_raw = (
+                                    f"{candidate_match.group(1)}-"
+                                    f"{candidate_match.group(2)}"
+                                )
+                                    
+                            else:
+                                candidate_raw = candidate_match.group(1)
+                                
+                            if (
+                                self._normalize_identifier(candidate_raw)
+                                == normalized
+                            ):
+                                text_occurrence_count += 1
+                                
+                        if (
+                            text_occurrence_count == 1
+                            and len(available_occurrences) == 1
+                        ):
+                            ocr_occurrence = available_occurrences[0]
+                        
+                            identifier_ocr_confidence = (
+                                ocr_occurrence.get("ocr_match_confidence")
+                            )
+                            
+                        elif (
+                            text_occurrence_count > 1
+                            or len(available_occurrences) > 1
+                        ):
+                            ocr_match_ambiguous = True
+
+                    # For OCR, classify using occurrence-level
+                    # confidence, never the page average.
+                    # For non-OCR evidence, preserve existing behavior.
+                    classification_confidence = (
+                        identifier_ocr_confidence
+                        if is_ocr_text
+                        else page_ocr_confidence
+                    )
+
                     quality = self._classify_identifier_candidate(
                         identifier_type=identifier_type,
                         identifier=normalized,
                         evidence_type=evidence_type,
                         extraction_method=str(extraction_method),
-                        source_confidence=source_confidence,
+                        source_confidence=classification_confidence,
                     )
 
-                    identifiers.append({
+                    review_reasons = list(
+                        quality["review_reasons"]
+                    )
+
+                    candidate_status = quality[
+                        "candidate_status"
+                    ]
+
+                    review_required = quality[
+                        "review_required"
+                    ]
+
+                    
+                    if is_ocr_text and ocr_occurrence is None:
+                        review_required = True
+                        
+                        reason = (
+                            "ocr_identifier_word_match_ambiguous"
+                            if ocr_match_ambiguous
+                            else "ocr_identifier_word_match_unavailable"
+                        )
+                        
+                        if reason not in review_reasons:
+                            review_reasons.append(reason)
+                            
+                        if candidate_status == "candidate":
+                            candidate_status = "candidate_review"
+
+                    classification_basis = quality[
+                        "classification_basis"
+                    ]
+
+                    if is_ocr_text:
+                        if ocr_occurrence is not None:
+                            classification_basis = (
+                                f"{classification_basis};"
+                                "identifier_level_ocr_confidence"
+                            )
+                                
+                        elif ocr_match_ambiguous:
+                            classification_basis = (
+                                f"{classification_basis};"
+                                "identifier_level_ocr_confidence_ambiguous"
+                            )
+                                
+                        else:
+                            classification_basis = (
+                                f"{classification_basis};"
+                                "identifier_level_ocr_confidence_unavailable"
+                            )
+
+                    identifier_record = {
                         "identifier_type": identifier_type,
                         "identifier": normalized,
                         "source_file": item.get("source_file"),
                         "source_location": item.get("source_location"),
                         "evidence_type": evidence_type,
                         "extraction_method": extraction_method,
-                        "confidence": source_confidence,
-                        "candidate_status": quality["candidate_status"],
-                        "review_required": quality["review_required"],
-                        "review_reasons": quality["review_reasons"],
-                        "classification_basis": quality[
-                            "classification_basis"
-                        ],
+
+                        # Confidence for this identifier occurrence.
+                        # None means no word-level match was available.
+                        "confidence": (
+                            identifier_ocr_confidence
+                            if is_ocr_text
+                            else page_ocr_confidence
+                        ),
+
+                        # Preserve page confidence separately for audit.
+                        "source_confidence": page_ocr_confidence,
+                        "page_ocr_confidence": (
+                            page_ocr_confidence
+                            if is_ocr_text
+                            else None
+                        ),
+                        "identifier_ocr_confidence": (
+                            identifier_ocr_confidence
+                        ),
+                        "ocr_match_status": (
+                            "matched"
+                            if ocr_occurrence is not None
+                            else (
+                                "ambiguous"
+                                if ocr_match_ambiguous
+                                else (
+                                    "unavailable"
+                                    if is_ocr_text
+                                    else "not_applicable"
+                                )
+                            )
+                        ),
+                        "ocr_occurrence_index": occurrence_index,
+                        "candidate_status": candidate_status,
+                        "review_required": review_required,
+                        "review_reasons": review_reasons,
+                        "classification_basis": classification_basis,
                         "verified": False,
-                    })
+                    }
+
+                    if ocr_occurrence is not None:
+                        identifier_record[
+                            "ocr_occurrence"
+                        ] = ocr_occurrence
+
+                    identifiers.append(identifier_record)
 
         return identifiers
 
@@ -656,10 +1315,18 @@ class DrawingRelationshipAnalyzer:
                         "source_confidence_outside_expected_range"
                     )
 
-                elif confidence < 0.80:
-                    reasons.append(
-                        "low_extraction_confidence"
+                else:
+                    threshold = (
+                        cls.IDENTIFIER_CONFIDENCE_THRESHOLDS.get(
+                            identifier_type,
+                            cls.DEFAULT_IDENTIFIER_CONFIDENCE_THRESHOLD,
+                        )
                     )
+
+                    if confidence < threshold:
+                        reasons.append(
+                            "low_extraction_confidence"
+                        )
 
             except (TypeError, ValueError):
                 reasons.append(
@@ -734,6 +1401,11 @@ class DrawingRelationshipAnalyzer:
                 "source_files": source_files,
                 "observations": observations,
                 "occurrence_count": len(observations),
+                "source_confidences": [
+                    item.get("source_confidence")
+                    for item in observations
+                    if item.get("source_confidence") is not None
+                ],
                 "cross_sheet_candidate": len(source_files) > 1,
                 "candidate_status": (
                     "candidate_review"
@@ -887,13 +1559,39 @@ class DrawingRelationshipAnalyzer:
         self,
         item: dict[str, Any],
     ) -> list[dict[str, str]]:
+        """
+        Extract identifiers from dimension evidence while recording
+        the scope in which each identifier was observed.
 
-        texts = []
+        Same-line co-occurrence is stronger contextual evidence than
+        occurrence elsewhere in an evidence block, but neither
+        establishes a physical or geometric association.
+        """
+
+        texts: list[tuple[str, str]] = []
 
         value = item.get("value")
-
-        if isinstance(value, str):
-            texts.append(value)
+        
+        evidence_type = str(
+            item.get("evidence_type", "unknown")
+        ).lower()
+            
+        extraction_method = str(
+            item.get("extraction_method", "unknown")
+        ).lower()
+        
+        is_ocr_text = (
+            evidence_type == "ocr_text"
+            and extraction_method == "pytesseract"
+        )
+            
+        # OCR blocks can contain unrelated dimensions and identifiers.
+        # Use their individual OCR lines below instead.
+        if isinstance(value, str) and not is_ocr_text:
+            texts.append((
+                value,
+                "same_evidence_text",
+            ))
 
         details = item.get("details")
 
@@ -911,14 +1609,28 @@ class DrawingRelationshipAnalyzer:
                     line = match.get("ocr_line")
 
                     if isinstance(line, str):
-                        texts.append(line)
+
+                        has_dimension = bool(
+                            self.DIMENSION_PATTERN.search(line)
+                        )
+
+                        texts.append((
+                            line,
+                            (
+                                "same_ocr_line"
+                                if has_dimension
+                                else "ocr_line_without_dimension"
+                            ),
+                        ))
 
         contexts = []
         seen = set()
 
-        for text in texts:
+        for text, context_scope in texts:
 
-            for identifier_type, pattern in self.IDENTIFIER_PATTERNS.items():
+            for identifier_type, pattern in (
+                self.IDENTIFIER_PATTERNS.items()
+            ):
 
                 for match in pattern.finditer(text):
 
@@ -934,12 +1646,35 @@ class DrawingRelationshipAnalyzer:
 
                     normalized = self._normalize_identifier(raw)
 
+                    if not normalized:
+                        continue
+
+                    if (
+                        identifier_type == "room"
+                        and normalized.upper()
+                        in self.ROOM_IDENTIFIER_EXCLUSIONS
+                    ):
+                    
+                        continue
+                        
+                    if identifier_type == "grid":
+                        if normalized.upper() in self.GRID_IDENTIFIER_EXCLUSIONS:
+                            continue
+                            
+                        # A number immediately followed by a measurement unit is
+                        # dimension evidence, not automatically a grid-line label.
+                        trailing_text = text[match.end():]
+                        
+                        if self.GRID_DIMENSION_UNIT_PATTERN.match(trailing_text):
+                            continue
+                            
                     key = (
                         identifier_type,
                         normalized,
+                        context_scope,
                     )
 
-                    if not normalized or key in seen:
+                    if key in seen:
                         continue
 
                     seen.add(key)
@@ -947,6 +1682,7 @@ class DrawingRelationshipAnalyzer:
                     contexts.append({
                         "identifier_type": identifier_type,
                         "identifier": normalized,
+                        "context_scope": context_scope,
                     })
 
         return contexts
@@ -1101,9 +1837,17 @@ class DrawingRelationshipAnalyzer:
                     key = (
                         context["identifier_type"],
                         context["identifier"],
+                        context.get(
+                            "context_scope",
+                            "unknown_context",
+                        ),
                     )
 
                     grouped[key].append({
+                        "context_scope": context.get(
+                            "context_scope",
+                            "unknown_context",
+                        ),
                         "dimension": {
                             "dimension_kind": dimension_group[
                                 "dimension_kind"
@@ -1129,6 +1873,7 @@ class DrawingRelationshipAnalyzer:
         for (
             identifier_type,
             identifier,
+            context_scope,
         ), observations in grouped.items():
 
             source_files = sorted({
@@ -1146,10 +1891,21 @@ class DrawingRelationshipAnalyzer:
                 "cross_sheet_candidate": len(source_files) > 1,
                 "confidence": "candidate",
                 "verified": False,
+                "context_scope": context_scope,
                 "interpretation": (
-                    "Identifier and dimension occur in the same extracted "
-                    "text context. This does not prove a physical or "
-                    "geometric association."
+                    (
+                        "Identifier and dimension were detected in the "
+                        "same OCR line. This is contextual evidence only; "
+                        "it does not establish a physical or geometric "
+                        "association."
+                    )
+                    if context_scope == "same_ocr_line"
+                    else (
+                        "Identifier and dimension were detected in the "
+                        "same evidence text or broader OCR context. "
+                        "Their local relationship has not been "
+                        "established."
+                    )
                 ),
             })
 

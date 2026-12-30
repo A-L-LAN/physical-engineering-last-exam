@@ -1189,7 +1189,24 @@ class DrawingAdapter:
                             "OCR-derived text; not verified engineering data.",
                             "Verify dimensions and annotations against the original.",
                             "Word boxes refer to the preprocessed image pixel space.",
-                        ],
+                            "Identifier confidence is based on matched OCR words when available.",
+                        ],details={
+                            "ocr_words": words,
+                            "ocr_coordinate_space": (
+                                "preprocessed_image_pixels"
+                            ),
+                            "page_ocr_confidence": (
+                                normalized_confidence
+                            ),
+                            "ocr_word_count": len(confidence_values),
+                            "ocr_stored_word_count": len(words),
+                            "ocr_word_data_truncated": (
+                                len(confidence_values)
+                                > MAX_OCR_WORDS_PER_PAGE
+                            ),
+                            "ocr_word_matching_available": True,
+                            "review_required": True,
+                        },
                     )
                 )
                 dimension_evidence = self._extract_text_evidence(
