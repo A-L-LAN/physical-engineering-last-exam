@@ -22,7 +22,7 @@ UPLOAD_REQUEST = ROOT / "kaggle_transfer" / "request" / "request.json"
 STATE_FILE = ROOT / "batch_exchange" / ".last_uploaded_request_id"
 
 # Archive configuration
-ARCHIVE_ROOT = ROOT / "request_archive"
+ARCHIVE_ROOT = ROOT.parent / "my-harness-request-archive"
 
 # Set this to the current submission/configuration name.
 # Can also be overridden using the PLE_RUN_NAME environment variable.

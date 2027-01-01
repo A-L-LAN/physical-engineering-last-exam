@@ -11,7 +11,7 @@ class BatchAdapterTests(unittest.TestCase):
         completion = {
             "id": "chatcmpl-test-text",
             "object": "chat.completion",
-            "model": "gpt-oss-120b",
+            "model": "gemma-4-26b-a4b-it",
             "choices": [
                 {
                     "index": 0,
