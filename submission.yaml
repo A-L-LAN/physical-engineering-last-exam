@@ -21,4 +21,4 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 # gpt-oss 120B's context window is 131,072 tokens: compact the prompt at 90,000, which leaves room for the default
 # 32,000-token reply (raise it for a model with a larger window)
 env:
-  COMPACT_AT_TOKENS: "90000"
+  COMPACT_AT_TOKENS: "200000"

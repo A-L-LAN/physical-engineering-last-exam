@@ -43,6 +43,8 @@ from typing import Any
 import openai
 import taskbridge
 import batch_transport
+import base64
+import mimetypes
 
 try:
   from ple_task_adapter import PLETaskAdapter
@@ -1029,6 +1031,84 @@ class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   The partial response is discarded and the call is retried.
   """
 
+def build_initial_user_content(
+    instruction: str,
+    drawing_report: dict[str, Any],
+    workdir: Path,
+) -> str | list[dict[str, Any]]:
+    """Attach one original raster drawing to the initial user message."""
+
+    root = workdir.resolve()
+
+    files = drawing_report.get("files", [])
+    if not isinstance(files, list):
+        return instruction
+
+    # Prefer PNG, then JPEG. Keep selection deterministic.
+    priority = {
+        ".png": 0,
+        ".jpg": 1,
+        ".jpeg": 2,
+    }
+
+    candidates = sorted(
+        (
+            item for item in files
+            if isinstance(item, dict)
+            and str(item.get("extension", "")).lower() in priority
+        ),
+        key=lambda item: (
+            priority[str(item.get("extension", "")).lower()],
+            str(item.get("name", "")).lower(),
+        ),
+    )
+
+    for item in candidates:
+        try:
+            path = Path(item["path"]).resolve()
+
+            # Only allow files inside the engineering workspace.
+            path.relative_to(root)
+
+            if not path.is_file():
+                continue
+
+            # Keep the first proof-of-concept request bounded.
+            if path.stat().st_size > 20 * 1024 * 1024:
+                continue
+
+            mime_type, _ = mimetypes.guess_type(path.name)
+
+            if mime_type not in ("image/png", "image/jpeg"):
+                continue
+
+            encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+            data_uri = f"data:{mime_type};base64,{encoded}"
+
+            return [
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": data_uri,
+                    },
+                },
+                {
+                    "type": "text",
+                    "text": (
+                        f"{instruction}\n\n"
+                        f"Attached original drawing image: {path.name}. "
+                        "Inspect the visual content of this image. "
+                        "Treat visual observations as candidate evidence "
+                        "and verify engineering values before relying on them."
+                    ),
+                },
+            ]
+
+        except (KeyError, OSError, ValueError):
+            continue
+
+    # Preserve the existing text-only behavior if no suitable image exists.
+    return instruction
 
 class Agent:
   """Manages the conversation, tool execution, and context compaction loop."""
@@ -1116,7 +1196,14 @@ class Agent:
                 minutes=int(left / 60) if left else "unlimited",
             ) + ("\n\n" + engineering_prompt if engineering_prompt else ""),
         },
-        {"role": "user", "content": self.session.instruction},
+        {
+            "role": "user",
+            "content": build_initial_user_content(
+              instruction=self.session.instruction,
+              drawing_report=initial.get("drawing_report", {}),
+              workdir=self.engineering_workdir,
+            ) if self.engineering is not None else self.session.instruction,
+        },
     ]
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
@@ -1626,21 +1713,42 @@ class Agent:
     )
 
   def estimate_prompt_tokens(self) -> int:
-    """Estimates prompt token count at four JSON characters per token.
+     """Estimate text tokens and reserve space for attached images."""
 
-    Skips `output_items`, which repeat a Responses API turn's text and calls
-    plus encrypted reasoning whose length does not track its token count.
+     total_chars = 0
+     image_tokens = 0
 
-    Returns:
-      Estimated number of tokens in `self.messages`.
-    """
-    return (
-        sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in self.messages
-        )
-        // 4
-    )
+     for message in self.messages:
+         normalized = {
+             key: value
+             for key, value in message.items()
+             if key != "output_items"
+         }
+
+         content = normalized.get("content")
+
+         if isinstance(content, list):
+             safe_content = []
+
+             for block in content:
+                 if (
+                     isinstance(block, dict)
+                     and block.get("type") == "image_url"
+                 ):
+                     # Do not count the base64 payload as text.
+                     image_tokens += 280
+                     safe_content.append({
+                         "type": "image_url",
+                         "image_url": {"url": "<image omitted>"},
+                     })
+                 else:
+                     safe_content.append(block)
+
+             normalized["content"] = safe_content
+
+         total_chars += len(json.dumps(normalized))
+
+     return total_chars // 4 + image_tokens
 
   async def stream(
       self,
