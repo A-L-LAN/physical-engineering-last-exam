@@ -1031,25 +1031,32 @@ class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   The partial response is discarded and the call is retried.
   """
 
+
 def build_initial_user_content(
     instruction: str,
     drawing_report: dict[str, Any],
     workdir: Path,
 ) -> str | list[dict[str, Any]]:
-    """Attach one original raster drawing to the initial user message."""
+    """Attach verified original raster drawings to the initial user message."""
 
-    root = workdir.resolve()
+    import io
+
+    from PIL import Image
+
+    root = workdir.expanduser().resolve()
 
     files = drawing_report.get("files", [])
     if not isinstance(files, list):
         return instruction
 
-    # Prefer PNG, then JPEG. Keep selection deterministic.
     priority = {
         ".png": 0,
         ".jpg": 1,
         ".jpeg": 2,
     }
+
+    max_image_bytes = 20 * 1024 * 1024
+    max_total_bytes = 40 * 1024 * 1024
 
     candidates = sorted(
         (
@@ -1063,52 +1070,124 @@ def build_initial_user_content(
         ),
     )
 
+    content: list[dict[str, Any]] = []
+    attached_names: list[str] = []
+    skipped: list[str] = []
+    total_bytes = 0
+
     for item in candidates:
+        name = str(item.get("name") or "unnamed drawing")
+
         try:
-            path = Path(item["path"]).resolve()
+            raw_path = item.get("path")
+            if not raw_path:
+                skipped.append(f"{name}: missing file path")
+                continue
+
+            path = Path(raw_path).expanduser().resolve(strict=True)
 
             # Only allow files inside the engineering workspace.
-            path.relative_to(root)
+            try:
+                path.relative_to(root)
+            except ValueError:
+                skipped.append(f"{name}: outside engineering workspace")
+                continue
 
             if not path.is_file():
+                skipped.append(f"{name}: not a regular file")
                 continue
 
-            # Keep the first proof-of-concept request bounded.
-            if path.stat().st_size > 20 * 1024 * 1024:
+            file_size = path.stat().st_size
+
+            if file_size <= 0:
+                skipped.append(f"{name}: empty file")
                 continue
 
-            mime_type, _ = mimetypes.guess_type(path.name)
-
-            if mime_type not in ("image/png", "image/jpeg"):
+            if file_size > max_image_bytes:
+                skipped.append(f"{name}: exceeds 20 MiB per-image limit")
                 continue
 
-            encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+            if total_bytes + file_size > max_total_bytes:
+                skipped.append(f"{name}: exceeds 40 MiB aggregate limit")
+                continue
+
+            data = path.read_bytes()
+
+            # Validate the actual image content, not only its extension.
+            with Image.open(io.BytesIO(data)) as image:
+                actual_format = image.format
+
+                if actual_format not in ("PNG", "JPEG"):
+                    skipped.append(
+                        f"{name}: unsupported actual image format "
+                        f"({actual_format})"
+                    )
+                    continue
+
+                image.verify()
+
+            mime_type = (
+                "image/png" if actual_format == "PNG"
+                else "image/jpeg"
+            )
+
+            encoded = base64.b64encode(data).decode("ascii")
             data_uri = f"data:{mime_type};base64,{encoded}"
 
-            return [
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": data_uri,
-                    },
+            content.append({
+                "type": "image_url",
+                "image_url": {
+                    "url": data_uri,
                 },
-                {
-                    "type": "text",
-                    "text": (
-                        f"{instruction}\n\n"
-                        f"Attached original drawing image: {path.name}. "
-                        "Inspect the visual content of this image. "
-                        "Treat visual observations as candidate evidence "
-                        "and verify engineering values before relying on them."
-                    ),
-                },
-            ]
+            })
 
-        except (KeyError, OSError, ValueError):
-            continue
+            attached_names.append(path.name)
+            total_bytes += len(data)
 
-    # Preserve the existing text-only behavior if no suitable image exists.
-    return instruction
+        except FileNotFoundError:
+            skipped.append(f"{name}: file not found")
+        except OSError as exc:
+            skipped.append(
+                f"{name}: file/image read error ({type(exc).__name__})"
+            )
+        except Exception as exc:
+            skipped.append(
+                f"{name}: image validation failed ({type(exc).__name__})"
+            )
+
+    # Preserve the original text-only behavior if no image is attachable.
+    if not content:
+        return instruction
+
+    attached_list = "\n".join(
+        f"- {name}" for name in attached_names
+    )
+
+    skipped_list = (
+        "\n".join(f"- {item}" for item in skipped)
+        if skipped else "- None"
+    )
+
+    text = (
+        f"{instruction}\n\n"
+        "ORIGINAL DRAWING IMAGES ATTACHED\n"
+        "The following original raster drawing files are attached. "
+        "Inspect each image visually. Treat visual observations as "
+        "candidate evidence and verify engineering values before "
+        "relying on them.\n\n"
+        f"Attached drawings ({len(attached_names)}):\n"
+        f"{attached_list}\n\n"
+        f"Raster drawings not attached ({len(skipped)}):\n"
+        f"{skipped_list}"
+    )
+
+    content.append({
+        "type": "text",
+        "text": text,
+    })
+
+    return content
+
 
 class Agent:
   """Manages the conversation, tool execution, and context compaction loop."""
